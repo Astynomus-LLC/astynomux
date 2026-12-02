@@ -1,0 +1,18 @@
+[package]
+name = "astynomux"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+default-run = "astynomuxd"
+
+[dependencies]
+astynomux-core = { path = "../core" }
+anyhow.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+terminal_size = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["termios"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
