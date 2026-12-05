@@ -1,0 +1,32 @@
+[package]
+name = "astynomux-plugins"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+astynomux-client = { path = "../client" }
+cap-fs-ext = "4"
+cap-std = "4"
+notify = "8"
+rquickjs = { version = "0.12", default-features = false, features = ["std"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tokio.workspace = true
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+url = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_Security", "Win32_UI_Shell"] }
+
+# The bundled bindings cover MSVC and MinGW/GCC, not the GNU/LLVM triple.
+[target.x86_64-pc-windows-gnullvm.dependencies]
+rquickjs = { version = "0.12", default-features = false, features = ["std", "bindgen"] }

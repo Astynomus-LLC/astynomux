@@ -1,0 +1,374 @@
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow, bail, ensure};
+use rquickjs::context::intrinsic;
+use rquickjs::{Context, Ctx, Error as JsError, Exception, Function, Persistent, Runtime};
+use serde_json::Value;
+
+use crate::api::{API_VERSION, Contributions};
+use crate::broker::Broker;
+
+const API_JS: &str = include_str!("runtime/api.js");
+pub(super) const HEAP_LIMIT: usize = 16 << 20;
+pub(super) const STACK_LIMIT: usize = 256 << 10;
+pub(super) const JSON_LIMIT: usize = 256 << 10;
+pub(super) const JS_TIME: Duration = Duration::from_millis(250);
+pub(super) const WALL_TIME: Duration = Duration::from_secs(3);
+pub(super) const MAX_CALLS: usize = 256;
+pub(super) const MAX_IO: usize = 32;
+pub(super) const MAX_REGISTRATIONS: usize = 128;
+pub(super) const MAX_HOOKS: usize = 16;
+pub(super) const MAX_TIMERS: usize = 16;
+
+type Callback = Persistent<Function<'static>>;
+
+struct Timer {
+    interval: Duration,
+    next: Instant,
+    callback: Callback,
+}
+
+#[derive(Default)]
+struct State {
+    active: bool,
+    registrations: usize,
+    ui: Arc<Contributions>,
+    commands: BTreeMap<String, Callback>,
+    hooks: Vec<Callback>,
+    timers: Vec<Timer>,
+}
+
+fn decode(json: &str) -> Result<Value> {
+    ensure!(json.len() <= JSON_LIMIT, "plugin JSON exceeds 256 KiB");
+    Ok(serde_json::from_str(json)?)
+}
+
+impl State {
+    fn change(
+        &mut self,
+        op: &str,
+        id: String,
+        title: &str,
+        data: &str,
+        cb: Option<Callback>,
+    ) -> Result<()> {
+        if let Some(kind) = op.strip_suffix(".set") {
+            return Arc::make_mut(&mut self.ui).set(kind, &id, decode(data)?);
+        }
+        ensure!(
+            !self.active,
+            "registration is only allowed during initialization"
+        );
+        ensure!(
+            self.registrations < MAX_REGISTRATIONS,
+            "too many plugin registrations"
+        );
+        let callback = || cb.ok_or_else(|| anyhow!("expected a callback function"));
+        match op {
+            "command" => {
+                let callback = callback()?;
+                Arc::make_mut(&mut self.ui).register("command", &id, title, Value::Null)?;
+                self.commands.insert(id, callback);
+            }
+            "event" => {
+                ensure!(self.hooks.len() < MAX_HOOKS, "too many event hooks");
+                self.hooks.push(callback()?);
+            }
+            "timer" => {
+                ensure!(self.timers.len() < MAX_TIMERS, "too many timers");
+                let ms = decode(data)?
+                    .as_u64()
+                    .filter(|ms| (1000..=2_147_483_647).contains(ms))
+                    .ok_or_else(|| {
+                        anyhow!("timer interval must be an integer from 1000 to 2147483647 ms")
+                    })?;
+                let interval = Duration::from_millis(ms);
+                self.timers.push(Timer {
+                    interval,
+                    next: Instant::now() + interval,
+                    callback: callback()?,
+                });
+            }
+            "key" => Arc::make_mut(&mut self.ui).bind(&id, title)?,
+            "menu" | "panel" | "pane" | "status" | "theme" | "layout" => {
+                Arc::make_mut(&mut self.ui).register(op, &id, title, decode(data)?)?;
+            }
+            _ => bail!("unknown registration operation"),
+        }
+        self.registrations += 1;
+        Ok(())
+    }
+}
+
+// Ref-counted by the instance, interrupt handler and native functions; contains no JS roots.
+struct Meter {
+    js_end: Cell<Instant>,
+    wall_end: Cell<Instant>,
+    calls: Cell<usize>,
+    io: Cell<usize>,
+    asynchronous: Cell<bool>,
+}
+
+impl Meter {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            js_end: Cell::new(now + JS_TIME),
+            wall_end: Cell::new(now + WALL_TIME),
+            calls: Cell::new(0),
+            io: Cell::new(0),
+            asynchronous: Cell::new(false),
+        }
+    }
+
+    fn start(&self) {
+        let now = Instant::now();
+        self.js_end.set(now + JS_TIME);
+        self.wall_end.set(now + WALL_TIME);
+        self.calls.set(0);
+        self.io.set(0);
+        // A VM which attempted asynchronous work cannot resume on a later turn.
+        // Its unrun jobs are disposed with the VM, never drained into another turn.
+    }
+
+    fn failure(&self) -> Option<&'static str> {
+        if self.asynchronous.get() {
+            return Some("asynchronous plugin work is not supported");
+        }
+        let now = Instant::now();
+        if now >= self.js_end.get() || now >= self.wall_end.get() {
+            return Some("plugin execution deadline exceeded");
+        }
+        if self.calls.get() > MAX_CALLS || self.io.get() > MAX_IO {
+            return Some("plugin native call budget exceeded");
+        }
+        None
+    }
+
+    fn check(&self) -> Result<()> {
+        match self.failure() {
+            Some(error) => Err(anyhow!(error)),
+            None => Ok(()),
+        }
+    }
+
+    fn charge(&self, io: bool) -> Result<()> {
+        self.check()?;
+        self.calls.set(self.calls.get() + 1);
+        if io {
+            self.io.set(self.io.get() + 1);
+        }
+        self.check()
+    }
+}
+
+// Only Instance owns callback roots; native functions hold a Weak<State> so a guest
+// closure retaining api cannot form a Rust/QuickJS reference cycle. Field order drops
+// all Persistent values before the context (which owns the runtime).
+pub(crate) struct Instance {
+    state: Rc<RefCell<State>>,
+    describe: Callback,
+    meter: Rc<Meter>,
+    context: Context,
+}
+
+fn install<'js>(
+    ctx: &Ctx<'js>,
+    state: &Rc<RefCell<State>>,
+    meter: &Rc<Meter>,
+    broker: Broker,
+) -> rquickjs::Result<Callback> {
+    let state = Rc::downgrade(state);
+    let changes = meter.clone();
+    let change = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>,
+              op: String,
+              id: String,
+              title: String,
+              data: String,
+              cb: Option<Callback>| {
+            let result = changes.charge(false).and_then(|()| {
+                let state = state
+                    .upgrade()
+                    .ok_or_else(|| anyhow!("instance unloaded"))?;
+                state.borrow_mut().change(&op, id, &title, &data, cb)
+            });
+            result.map_err(|e| Exception::throw_type(&ctx, &e.to_string()))
+        },
+    )?;
+    let io_meter = meter.clone();
+    let io = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, op: String, data: String| {
+            let result = (|| -> Result<String> {
+                io_meter.charge(true)?;
+                let input = decode(&data)?;
+                io_meter.check()?;
+                let start = Instant::now();
+                let result = broker.invoke(&op, input, io_meter.wall_end.get());
+                // Broker operations use the same absolute wall deadline. Only time spent
+                // in the broker is excluded from the shorter JS execution budget.
+                io_meter.js_end.set(io_meter.js_end.get() + start.elapsed());
+                io_meter.check()?;
+                Ok(serde_json::to_string(&result?)?)
+            })();
+            result.map_err(|e| Exception::throw_type(&ctx, &e.to_string()))
+        },
+    )?;
+    let init: Function = ctx.eval(API_JS)?;
+    init.call((change, io, API_VERSION))
+}
+
+/// Run only our bootstrap (no guest source or broker) to describe its installed API.
+pub(super) fn api_methods() -> Result<String> {
+    let rt = Runtime::new()?;
+    let context = Context::custom::<(intrinsic::Eval, intrinsic::Json, intrinsic::MapSet)>(&rt)?;
+    context.with(|ctx| {
+        let init: Function = ctx.eval(API_JS)?;
+        Ok(init.call((rquickjs::Null, rquickjs::Null, API_VERSION, true))?)
+    })
+}
+
+impl Instance {
+    pub(crate) fn load(source: &str, broker: Broker) -> Result<Self> {
+        let rt = Runtime::new()?;
+        rt.set_memory_limit(HEAP_LIMIT);
+        rt.set_max_stack_size(STACK_LIMIT);
+        // No module resolver/loader, standard IO helpers, shared memory/Atomics.wait,
+        // WeakRef finalizers or Proxy traps. Script evaluation only uses this context.
+        let context = Context::custom::<(
+            intrinsic::Eval,
+            intrinsic::Json,
+            intrinsic::MapSet,
+            intrinsic::RegExpCompiler,
+            intrinsic::RegExp,
+            intrinsic::Promise,
+        )>(&rt)?;
+        let meter = Rc::new(Meter::new());
+        let interrupt = meter.clone();
+        rt.set_interrupt_handler(Some(Box::new(move || interrupt.failure().is_some())));
+        let promises = meter.clone();
+        rt.set_promise_hook(Some(Box::new(move |_, _, _, _| {
+            promises.asynchronous.set(true)
+        })));
+        let state = Rc::new(RefCell::new(State::default()));
+        let describe = context.with(|ctx| install(&ctx, &state, &meter, broker))?;
+        let instance = Self {
+            state,
+            describe,
+            meter,
+            context,
+        };
+        instance.turn(|ctx| ctx.eval::<(), _>(source))?;
+        {
+            let mut state = instance.state.borrow_mut();
+            state.ui.validate()?;
+            state.active = true;
+        }
+        Ok(instance)
+    }
+
+    fn turn<T>(&self, run: impl for<'js> FnOnce(&Ctx<'js>) -> rquickjs::Result<T>) -> Result<T> {
+        self.meter.start();
+        self.meter.check()?;
+        let result = self.context.with(|ctx| {
+            let result = run(&ctx);
+            if let Err(JsError::Exception) = &result {
+                let thrown = ctx.catch();
+                self.meter.check()?;
+                let describe = self.describe.clone().restore(&ctx)?;
+                let message = describe.call::<_, String>((thrown,)).unwrap_or_else(|_| {
+                    ctx.catch();
+                    "plugin threw an exception".into()
+                });
+                // The JS reporter bounds the data and never invokes guest getters. Strip
+                // control characters so an error can be displayed on one line in the shell.
+                let message: String = message
+                    .chars()
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .collect();
+                bail!("plugin error: {message}");
+            }
+            Ok(result?)
+        });
+        // queueMicrotask / import() jobs, including discarded promises, never execute.
+        if self.context.runtime().is_job_pending() {
+            self.meter.asynchronous.set(true);
+        }
+        self.meter.check()?;
+        result
+    }
+
+    pub(crate) fn contributions(&self) -> Arc<Contributions> {
+        self.state.borrow().ui.clone()
+    }
+
+    pub(crate) fn invoke(&mut self, command: &str, args: &Value) -> Result<Value> {
+        let callback = self
+            .state
+            .borrow()
+            .commands
+            .get(command)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown plugin command"))?;
+        let json = self.turn(|ctx| {
+            let arg = ctx.json_parse(args.to_string())?;
+            callback.restore(ctx)?.call::<_, String>((arg,))
+        })?;
+        decode(&json)
+    }
+
+    pub(crate) fn has_hooks(&self) -> bool {
+        !self.state.borrow().hooks.is_empty()
+    }
+
+    pub(crate) fn event(&mut self, frame: &Value) -> Result<()> {
+        let count = self.state.borrow().hooks.len();
+        if count == 0 {
+            return Ok(());
+        }
+        self.turn(|ctx| {
+            let data = frame.to_string();
+            for i in 0..count {
+                let callback = self.state.borrow().hooks[i].clone().restore(ctx)?;
+                // Mutating a frame in one subscriber cannot change the next subscriber's input.
+                callback.call::<_, ()>((ctx.json_parse(data.as_bytes())?,))?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn next_tick(&self) -> Option<Instant> {
+        self.state.borrow().timers.iter().map(|t| t.next).min()
+    }
+
+    pub(crate) fn tick(&mut self, now: Instant) -> Result<()> {
+        self.turn(|ctx| {
+            let count = self.state.borrow().timers.len();
+            for i in 0..count {
+                let callback = {
+                    let state = self.state.borrow();
+                    let timer = &state.timers[i];
+                    if timer.next > now {
+                        continue;
+                    }
+                    timer.callback.clone().restore(ctx)?
+                };
+                let result = callback.call::<_, ()>(());
+                let mut state = self.state.borrow_mut();
+                let timer = &mut state.timers[i];
+                timer.next = now.max(Instant::now()) + timer.interval;
+                result?;
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

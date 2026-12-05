@@ -14,7 +14,7 @@ pub(super) fn child() -> Result<ExitStatus> {
         "demo child requires a PTY"
     );
     #[cfg(windows)]
-    astynomux::enable_vt_output()?;
+    astynomux_cli::enable_vt_output()?;
     let mut out = io::stdout().lock();
     write!(out, "\x1b[1;31m{TEXT}\x1b[0m")?;
     out.flush()?;

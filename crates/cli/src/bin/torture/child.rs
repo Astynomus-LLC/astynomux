@@ -26,7 +26,7 @@ fn raw_console() -> Result<()> {
         ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
         ENABLE_VIRTUAL_TERMINAL_INPUT, GetConsoleMode, SetConsoleMode,
     };
-    astynomux::enable_vt_output()?;
+    astynomux_cli::enable_vt_output()?;
     let input = io::stdin();
     let handle = input.as_raw_handle();
     let mut mode = 0;

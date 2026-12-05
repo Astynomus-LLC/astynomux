@@ -1,4 +1,6 @@
-//! Single-child command plumbing shared by the two local executables.
+//! Shared command-line and developer tool helpers.
+
+pub mod console;
 
 use std::ffi::OsString;
 

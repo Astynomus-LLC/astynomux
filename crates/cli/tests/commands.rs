@@ -1,7 +1,6 @@
 use std::process::Command;
 
-/// Use a native executable, not the offline VT fixture. Both binaries must
-/// preserve argv and the child's nonzero status, not just notice PTY EOF.
+/// The standalone debug binary preserves argv and the child's nonzero status.
 fn sample(command: &mut Command) -> &mut Command {
     #[cfg(unix)]
     command.args([
@@ -34,18 +33,4 @@ fn debug_preserves_the_child_result_and_shows_the_decoded_grid() {
         assert!(dump.contains("cursor=(3,0)"), "{dump}");
         assert!(dump.contains("cols 0..3: fg=Named(Green)"), "{dump}");
     }
-}
-
-#[test]
-fn daemon_returns_the_child_status_without_forwarding_raw_terminal_output() {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_astynomuxd"));
-    cmd.arg("--");
-    let result = sample(&mut cmd).output().unwrap();
-    assert_eq!(
-        result.status.code(),
-        Some(23),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    assert!(result.stdout.is_empty());
 }

@@ -1,13 +1,15 @@
 #[path = "debug/demo.rs"]
 mod demo;
+#[path = "debug/session_demo.rs"]
+mod session_demo;
 
 use std::io::{self, Write};
 
 use anyhow::{Context, Result, bail};
-use astynomux::{command, exit_with, supervise};
+use astynomux_cli::{command, exit_with, supervise};
 use astynomux_core::{Cell, ExitStatus, Pty, Size, Terminal};
 
-const USAGE: &str = "Usage: astynomux-debug [--size COLSxROWS] [--] COMMAND [ARG ...]\n       astynomux-debug --demo";
+const USAGE: &str = "Usage: astynomux-debug [--size COLSxROWS] [--] COMMAND [ARG ...]\n       astynomux-debug --demo\n       astynomux-debug --session-demo";
 
 fn dump(t: &Terminal) -> io::Result<()> {
     let out = io::stdout();
@@ -57,6 +59,9 @@ async fn run() -> Result<ExitStatus> {
             }
             Some("--demo") if last_argument => return demo::run().await,
             Some("--demo-child") if last_argument => return demo::child(),
+            Some("--session-demo") if last_argument => return session_demo::run().await,
+            Some("--session-child-left") if last_argument => return session_demo::child('L'),
+            Some("--session-child-right") if last_argument => return session_demo::child('R'),
             Some("--size") => {
                 args.next();
                 let arg = args.next().context(USAGE)?;

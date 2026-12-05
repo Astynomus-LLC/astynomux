@@ -1,0 +1,114 @@
+// Called once, in a pristine context. The two Rust functions remain lexical; neither
+// a native dispatcher nor a guest-writable callback table is installed on globalThis.
+(change, broker, version, reference) => {
+  "use strict";
+  const {freeze, defineProperty, getOwnPropertyDescriptor, hasOwn} = Object;
+  const {stringify, parse} = JSON;
+  const {isFinite} = Number;
+  const Fail = TypeError;
+  const slice = Function.call.bind(String.prototype.slice);
+
+  function encode(value) {
+    return stringify(value, (_, v) => {
+      switch (typeof v) {
+        case "string": case "boolean": case "object": return v;
+        case "number": if (isFinite(v)) return v;
+      }
+      throw new Fail("expected JSON data");
+    });
+  }
+  function checkFunction(fn) {
+    if (typeof fn !== "function") throw new Fail("expected a callback function");
+  }
+  function sync(value) {
+    if (value != null && (typeof value === "object" || typeof value === "function") &&
+        typeof value.then === "function") throw new Fail("plugin callbacks must be synchronous");
+    return value;
+  }
+  // Only reference generation keeps a side table. Its keys are the served
+  // functions themselves; no metadata, dispatchers or callback roots escape.
+  const docs = reference ? new Map() : null;
+  function method(params, summary, fn) {
+    if (docs) docs.set(fn, {params, summary});
+    return fn;
+  }
+  const register = (kind, param, summary) => method("id, title, " + param, summary,
+    (id, title, value) => change(kind, id, title, encode(value), null));
+  const surface = (kind, param, summary) => freeze({
+    register: register(kind, param, summary),
+    set: method("id, " + param, "Replace this instance's registered " + kind + " value.",
+      (id, value) => change(kind + ".set", id, "", encode(value), null))
+  });
+  const api = freeze({
+    version,
+    commands: freeze({register: method("id, title, fn",
+      "Register a local command. `fn(args)` receives JSON (null if absent); return JSON or undefined (null).",
+      (id, title, fn) => {
+        checkFunction(fn);
+        change("command", id, title, "null", arg => {
+          const value = sync(fn(arg));
+          return value === undefined ? "null" : encode(value);
+        });
+      })}),
+    keys: freeze({bind: method("chord, command",
+      "Bind a local command with null args. Use `ctrl-alt-` plus one lowercase letter or digit, except reserved w.",
+      (chord, command) => change("key", chord, command, "", null))}),
+    menus: freeze({register: register("menu", "commands",
+      "Show an ordered array of 1–128 distinct local command IDs. A selection invokes that command with null args.")}),
+    panels: surface("panel", "view", "Register a titled panel from a View tree."),
+    panes: surface("pane", "view", "Register a native desktop pane from a View tree, not a daemon PTY."),
+    status: surface("status", "text", "Register single-line status text (at most 512 UTF-8 bytes, no controls)."),
+    themes: freeze({register: register("theme", "colors",
+      "Map frame roles (listed below) to `#rrggbb` strings. Missing roles keep their default colors.")}),
+    layouts: freeze({register: register("layout", "layout",
+      "Select local surfaces with `{pane: id|null, panels: [id, …]}`; no duplicate panels. This is not the window layout file format.")}),
+    events: freeze({subscribe: method("fn", "Receive normalized state frames in `fn(frame)`; see the state reducer below.", fn => {
+      checkFunction(fn);
+      change("event", "", "", "", frame => { sync(fn(frame)); });
+    })}),
+    timers: freeze({every: method("ms, fn",
+      "Call `fn()` serially while enabled. Missed ticks coalesce. Interval: integer 1000–2147483647 ms.", (ms, fn) => {
+        checkFunction(fn);
+        change("timer", "", "", encode(ms), () => { sync(fn()); });
+      })}),
+    storage: freeze({
+      get: method("key", "Read instance-private persistent JSON; returns null if absent.",
+        key => parse(broker("storage.get", encode(key)))),
+      set: method("key, value", "Atomically save JSON under a private key. Storage survives disable/reload.",
+        (key, value) => { broker("storage.set", encode({__proto__: null, key, value})); })
+    }),
+    network: freeze({request: method("spec",
+      "Requires network. Pass `{method, url, headers?, body?}`; returns `{status, body}` (text), including non-2xx responses.",
+      spec => parse(broker("network.request", encode(spec))))}),
+    exec: freeze({run: method("argv, stdin?",
+      "Requires exec; arbitrary programs also require network. Pass literal argv and optional UTF-8 input. Returns `{code, stdout, stderr}`.",
+      (argv, stdin) => {
+        const input = {__proto__: null, argv};
+        if (stdin !== undefined) input.stdin = stdin;
+        return parse(broker("exec.run", encode(input)));
+      })})
+  });
+  defineProperty(globalThis, "api", {value: api, enumerable: true});
+  if (docs) {
+    const lines = [];
+    for (const [group, members] of Object.entries(api)) {
+      if (group === "version") continue;
+      for (const [name, fn] of Object.entries(members)) {
+        const {params, summary} = docs.get(fn);
+        lines.push("- `api." + group + "." + name + "(" + params + ")` — " + summary);
+      }
+    }
+    return lines.join("\n");
+  }
+
+  // Never inspect thrown values via coercion, stack formatting or a property getter.
+  // Proxy is deliberately not an installed intrinsic, so own-descriptor lookup is inert.
+  return thrown => {
+    if (typeof thrown === "string") return slice(thrown, 0, 256);
+    if (thrown !== null && typeof thrown === "object") {
+      const d = getOwnPropertyDescriptor(thrown, "message");
+      if (d && hasOwn(d, "value") && typeof d.value === "string") return slice(d.value, 0, 256);
+    }
+    return "plugin threw an exception";
+  };
+}
