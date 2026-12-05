@@ -86,7 +86,7 @@ pub(super) fn render(
     let p = &node.content;
     let enabled = inherited && p.disabled != Some(true);
     let focused = enabled && tree.focus == Some(node.id);
-    let mut el = layout::frame(node, region);
+    let mut el = layout::flow(layout::frame(node, region), node, parent, tree);
     if node.kind == UiKind::Item
         && parent.is_some_and(|list| list.content.selected_child == Some(node.id))
     {
@@ -165,7 +165,7 @@ pub(super) fn render(
         let title: SharedString = title.to_owned().into();
         el = el.tooltip(move |_, cx| hint(title.clone(), cx));
     }
-    el.into_any_element()
+    layout::finish(el, node, tree)
 }
 
 fn preview_only(tree: &UiTree, n: &UiNode) -> bool {
@@ -428,23 +428,27 @@ fn choice(
     el.into_any_element()
 }
 
-fn symbol(name: &str) -> AnyElement {
+fn symbol(name: &str) -> gpui::Svg {
     let glyph = match name {
         "chev" | "chevron-down" => Icon::ChevronDown,
         "folder" | "scratch-folder" => Icon::Folder,
         "file" => Icon::File,
+        "copy" => Icon::Copy,
+        "edit" => Icon::Edit,
         "cpu" | "model" => Icon::Agent,
         "context" => Icon::Monitor,
         "search" => Icon::Search,
-        "clock" => Icon::Clock,
+        "clock" | "history" => Icon::Clock,
         "terminal" => Icon::Terminal,
         "close" => Icon::Close,
-        "settings" => Icon::Settings,
+        "settings" | "gear" => Icon::Settings,
         "lightbulb" => Icon::Lightbulb,
-        "users" => Icon::Users,
-        _ => return secondary(name.to_owned()).into_any_element(),
+        "users" | "agents" => Icon::Users,
+        // A descriptor is not a label or a glyph in the inherited font.
+        // Reserve the normal hit target without painting an unknown symbol.
+        _ => return gpui::svg().size(crate::chrome::ICON).flex_none(),
     };
-    icon(glyph, C.muted).into_any_element()
+    icon(glyph, C.muted)
 }
 
 #[cfg(test)]
@@ -460,6 +464,29 @@ mod tests {
             settled: false,
             content: Presentation::default(),
         }
+    }
+
+    #[gpui::test]
+    fn message_action_icons_and_unknown_descriptors_occupy_one_icon_slot(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{AvailableSpace::MaxContent, size};
+
+        let space = size(MaxContent, MaxContent);
+        cx.add_empty_window()
+            .draw(Default::default(), space, |window, cx| {
+                let slot = size(crate::chrome::ICON, crate::chrome::ICON);
+                for name in ["copy", "edit", "unavailable-provider-icon", "\u{f013}"] {
+                    assert_eq!(
+                        symbol(name)
+                            .into_any_element()
+                            .layout_as_root(space, window, cx),
+                        slot,
+                        "{name}"
+                    );
+                }
+                gpui::Empty
+            });
     }
 
     #[test]

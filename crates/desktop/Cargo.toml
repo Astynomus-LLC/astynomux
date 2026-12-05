@@ -20,6 +20,9 @@ tokio = { workspace = true, features = ["io-util", "process", "rt-multi-thread"]
 url = "2"
 wry = "0.58.2"
 
+[dev-dependencies]
+gpui = { version = "=0.2.2", features = ["test-support"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-web-kit = { version = "0.3", default-features = false, features = ["WKPreferences", "WKWebViewConfiguration", "WKWebsiteDataStore"] }

@@ -2,6 +2,8 @@
 
 [Astynomux and Tern, side by side: composer and model picker](tsp-comparison.png) · [Live edit and committed model](tsp-live.png) · [Four terminal fallback states](tsp-fallback.png) · [ACP control](tsp-acp.png)
 
+[Native text layout: same-tree before/after captures and replay](tsp-layout-demo.md)
+
 The comparison uses actual 1160 × 800 logical-pixel windows: Astynomux on Ubuntu/X11 and Tern 0.9.40 on macOS, both running **omp 19.4.3** with the same two local model descriptors. No new reference image was attached to this prompt; the Tern captures are from a separate, freshly launched Tern instance. The comparison scales its Retina captures to the same logical size. No controls or picker results were drawn into the screenshots.
 
 ## Try it

@@ -67,6 +67,30 @@ fn highlight(s: &SpanStyle) -> HighlightStyle {
     h
 }
 
+// The wire's `icon` spans can contain a private code point from omp's icon
+// font, not a Unicode symbol. We don't ship that font. Leave a blank instead
+// of asking a platform fallback to paint tofu or an unrelated private glyph.
+fn append_span(out: &mut String, span: &Span) {
+    if span
+        .format
+        .style
+        .as_deref()
+        .is_some_and(|s| s.split_whitespace().any(|t| t == "icon"))
+    {
+        for c in span.text.chars() {
+            if matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{ffffd}' | '\u{100000}'..='\u{10fffd}')
+            {
+                // Marks later in the line still address the original UTF-16 offsets.
+                out.extend(std::iter::repeat_n(' ', c.len_utf16()));
+            } else {
+                out.push(c);
+            }
+        }
+    } else {
+        out.push_str(&span.text);
+    }
+}
+
 pub(super) fn rich(
     plain: Option<&str>,
     spans: Option<&[Span]>,
@@ -83,7 +107,7 @@ pub(super) fn rich(
     let mut runs = Vec::new();
     for span in spans {
         let start = source.len();
-        source.push_str(&span.text);
+        append_span(&mut source, span);
         let h = highlight(&span.format);
         if h != HighlightStyle::default() {
             runs.push((start..source.len(), h));
@@ -205,6 +229,25 @@ pub(super) fn editor(node: &UiNode, e: &EditorState, focused: bool) -> AnyElemen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icon_font_fallback_preserves_text_and_following_mark_offsets() {
+        let mut span = Span {
+            text: "界\u{f12b7}🐱\u{e001}".into(),
+            format: SpanStyle {
+                style: Some("dim icon".into()),
+                ..Default::default()
+            },
+        };
+        let mut display = String::new();
+        append_span(&mut display, &span);
+        assert_eq!(display, "界  🐱 ");
+        assert!(display[byte_at(&display, 3).unwrap()..].starts_with('🐱'));
+        display.clear();
+        span.format.style = None;
+        append_span(&mut display, &span);
+        assert_eq!(display, span.text);
+    }
 
     #[test]
     fn a_reversed_selection_after_a_surrogate_pair_paints_the_named_scalars() {
