@@ -12,12 +12,13 @@ use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watche
 use tokio::{sync::watch, time::Instant};
 
 const QUIET: Duration = Duration::from_millis(120);
-const FOLDERS: [&str; 2] = ["layouts", "mods"];
+const FOLDERS: [&str; 3] = ["layouts", "mods", "plugins"];
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 struct Revisions {
     layouts: u64,
     mods: u64,
+    plugins: u64,
     // A folder may be replaced while multiple notifications coalesce. Never
     // lose the instruction to bind its new inode behind a later ordinary edit.
     bindings: u64,
@@ -33,6 +34,7 @@ impl Revisions {
     fn rescan(&mut self) {
         self.layouts = self.layouts.wrapping_add(1);
         self.mods = self.mods.wrapping_add(1);
+        self.plugins = self.plugins.wrapping_add(1);
         self.bindings = self.bindings.wrapping_add(1);
     }
 
@@ -59,7 +61,8 @@ impl Revisions {
             let ext = path.extension().and_then(OsStr::to_str);
             let layouts = Path::new("layouts");
             let mods = Path::new("mods");
-            if path == layouts || path == mods {
+            let plugins = Path::new("plugins");
+            if path == layouts || path == mods || path == plugins {
                 self.bindings = self.bindings.wrapping_add(1);
             }
             if path == layouts
@@ -70,6 +73,11 @@ impl Revisions {
             }
             if path == mods || (parent == Some(mods) && (listing || ext == Some("js"))) {
                 self.mods = self.mods.wrapping_add(1);
+            }
+            // Installed single-file scripts have no manifest or privileged grants.
+            // Package subdirectories keep their explicit reload workflow.
+            if path == plugins || (parent == Some(plugins) && ext == Some("js")) {
+                self.plugins = self.plugins.wrapping_add(1);
             }
         }
         before != *self
@@ -174,20 +182,21 @@ impl Saves {
         }
     }
 
-    pub(super) async fn changed(&mut self) -> (bool, bool) {
+    pub(super) async fn changed(&mut self) -> (bool, bool, bool) {
         let Some(inputs) = &mut self.inputs else {
             return pending().await;
         };
         if let Err(e) = inputs.settled().await {
             self.problem = Some(format!("watcher closed: {e}"));
             self.inputs = None;
-            return (true, true);
+            return (true, true, true);
         }
         let signal = inputs.signals.borrow_and_update();
         let previous = std::mem::replace(&mut inputs.seen, signal.revisions);
         let changed = (
             previous.layouts != inputs.seen.layouts,
             previous.mods != inputs.seen.mods,
+            previous.plugins != inputs.seen.plugins,
         );
         if inputs.seen.bindings != previous.bindings {
             let error = signal.error.clone();

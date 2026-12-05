@@ -9,7 +9,7 @@ use rquickjs::context::intrinsic;
 use rquickjs::{Context, Ctx, Error as JsError, Exception, Function, Persistent, Runtime};
 use serde_json::Value;
 
-use crate::api::{API_VERSION, Contributions};
+use crate::api::{API_VERSION, Contributions, View};
 use crate::broker::Broker;
 
 const API_JS: &str = include_str!("runtime/api.js");
@@ -38,7 +38,9 @@ struct State {
     registrations: usize,
     ui: Arc<Contributions>,
     commands: BTreeMap<String, Callback>,
+    renderers: Vec<(String, Callback)>,
     hooks: Vec<Callback>,
+    roster_hooks: Vec<Callback>,
     timers: Vec<Timer>,
 }
 
@@ -57,6 +59,10 @@ impl State {
         cb: Option<Callback>,
     ) -> Result<()> {
         if let Some(kind) = op.strip_suffix(".set") {
+            ensure!(
+                kind != "pane" || !self.renderers.iter().any(|(pane, _)| pane == &id),
+                "a renderer publishes its pane by returning a tree"
+            );
             return Arc::make_mut(&mut self.ui).set(kind, &id, decode(data)?);
         }
         ensure!(
@@ -74,9 +80,17 @@ impl State {
                 Arc::make_mut(&mut self.ui).register("command", &id, title, Value::Null)?;
                 self.commands.insert(id, callback);
             }
-            "event" => {
-                ensure!(self.hooks.len() < MAX_HOOKS, "too many event hooks");
-                self.hooks.push(callback()?);
+            "event" | "roster" => {
+                ensure!(
+                    self.hooks.len() + self.roster_hooks.len() < MAX_HOOKS,
+                    "too many event hooks"
+                );
+                let hooks = if op == "event" {
+                    &mut self.hooks
+                } else {
+                    &mut self.roster_hooks
+                };
+                hooks.push(callback()?);
             }
             "timer" => {
                 ensure!(self.timers.len() < MAX_TIMERS, "too many timers");
@@ -92,6 +106,11 @@ impl State {
                     next: Instant::now() + interval,
                     callback: callback()?,
                 });
+            }
+            "renderer" => {
+                let callback = callback()?;
+                Arc::make_mut(&mut self.ui).register("renderer", &id, title, Value::Null)?;
+                self.renderers.push((id, callback));
             }
             "key" => Arc::make_mut(&mut self.ui).bind(&id, title)?,
             "menu" | "panel" | "pane" | "status" | "theme" | "layout" => {
@@ -111,6 +130,7 @@ struct Meter {
     calls: Cell<usize>,
     io: Cell<usize>,
     asynchronous: Cell<bool>,
+    rendering: Cell<bool>,
 }
 
 impl Meter {
@@ -122,17 +142,16 @@ impl Meter {
             calls: Cell::new(0),
             io: Cell::new(0),
             asynchronous: Cell::new(false),
+            rendering: Cell::new(false),
         }
     }
 
-    fn start(&self) {
+    fn start(&self, js_budget: Duration) {
         let now = Instant::now();
-        self.js_end.set(now + JS_TIME);
+        self.js_end.set(now + js_budget);
         self.wall_end.set(now + WALL_TIME);
         self.calls.set(0);
         self.io.set(0);
-        // A VM which attempted asynchronous work cannot resume on a later turn.
-        // Its unrun jobs are disposed with the VM, never drained into another turn.
     }
 
     fn failure(&self) -> Option<&'static str> {
@@ -162,6 +181,10 @@ impl Meter {
         if io {
             self.io.set(self.io.get() + 1);
         }
+        ensure!(
+            !self.rendering.get(),
+            "host calls are not allowed in renderers"
+        );
         self.check()
     }
 }
@@ -270,12 +293,22 @@ impl Instance {
             state.ui.validate()?;
             state.active = true;
         }
+        instance.render_panes();
         Ok(instance)
     }
 
     fn turn<T>(&self, run: impl for<'js> FnOnce(&Ctx<'js>) -> rquickjs::Result<T>) -> Result<T> {
-        self.meter.start();
+        self.budgeted_turn(JS_TIME, run)
+    }
+
+    fn budgeted_turn<T>(
+        &self,
+        budget: Duration,
+        run: impl for<'js> FnOnce(&Ctx<'js>) -> rquickjs::Result<T>,
+    ) -> Result<T> {
+        self.meter.start(budget);
         self.meter.check()?;
+        let pending_before = self.context.runtime().is_job_pending();
         let result = self.context.with(|ctx| {
             let result = run(&ctx);
             if let Err(JsError::Exception) = &result {
@@ -296,12 +329,49 @@ impl Instance {
             }
             Ok(result?)
         });
-        // queueMicrotask / import() jobs, including discarded promises, never execute.
-        if self.context.runtime().is_job_pending() {
+        // A renderer may have left quarantined jobs. We never drain them, including
+        // on subsequent turns. New promises/imports are detected by the promise hook.
+        if !pending_before && self.context.runtime().is_job_pending() {
             self.meter.asynchronous.set(true);
         }
         self.meter.check()?;
         result
+    }
+
+    /// Run on the instance's serial worker. No JS or partial trees escape to a reader.
+    fn render_panes(&self) {
+        let count = self.state.borrow().renderers.len();
+        if count == 0 {
+            return;
+        }
+        // Reserve an independent slice for each pane. A loop in one cannot consume
+        // a sibling's slice or turn one refresh into N full execution deadlines.
+        let budget = JS_TIME / count as u32;
+        self.meter.rendering.set(true);
+        for i in 0..count {
+            let callback = self.state.borrow().renderers[i].1.clone();
+            let json =
+                self.budgeted_turn(budget, |ctx| callback.restore(ctx)?.call::<_, String>(()));
+            self.meter.asynchronous.set(false);
+
+            let mut state = self.state.borrow_mut();
+            let State { renderers, ui, .. } = &mut *state;
+            let id = &renderers[i].0;
+            let view = json
+                .and_then(|json| View::from_value(decode(&json)?, Some(&ui.commands)))
+                .unwrap_or_else(|error| View::RenderError {
+                    message: error
+                        .to_string()
+                        .chars()
+                        .take(256)
+                        .map(|c| if c.is_control() { ' ' } else { c })
+                        .collect(),
+                });
+            if ui.panes[id].view != view {
+                Arc::make_mut(ui).panes.get_mut(id).unwrap().view = view;
+            }
+        }
+        self.meter.rendering.set(false);
     }
 
     pub(crate) fn contributions(&self) -> Arc<Contributions> {
@@ -320,27 +390,43 @@ impl Instance {
             let arg = ctx.json_parse(args.to_string())?;
             callback.restore(ctx)?.call::<_, String>((arg,))
         })?;
-        decode(&json)
+        let value = decode(&json)?;
+        self.render_panes();
+        Ok(value)
     }
 
     pub(crate) fn has_hooks(&self) -> bool {
         !self.state.borrow().hooks.is_empty()
     }
 
+    pub(crate) fn has_roster_hooks(&self) -> bool {
+        !self.state.borrow().roster_hooks.is_empty()
+    }
+
     pub(crate) fn event(&mut self, frame: &Value) -> Result<()> {
-        let count = self.state.borrow().hooks.len();
+        self.dispatch_hooks(frame, |s| &s.hooks)
+    }
+
+    pub(crate) fn roster(&mut self, rows: &Value) -> Result<()> {
+        self.dispatch_hooks(rows, |s| &s.roster_hooks)
+    }
+
+    fn dispatch_hooks(&mut self, frame: &Value, hooks: fn(&State) -> &[Callback]) -> Result<()> {
+        let count = hooks(&self.state.borrow()).len();
         if count == 0 {
             return Ok(());
         }
         self.turn(|ctx| {
             let data = frame.to_string();
             for i in 0..count {
-                let callback = self.state.borrow().hooks[i].clone().restore(ctx)?;
+                let callback = hooks(&self.state.borrow())[i].clone().restore(ctx)?;
                 // Mutating a frame in one subscriber cannot change the next subscriber's input.
                 callback.call::<_, ()>((ctx.json_parse(data.as_bytes())?,))?;
             }
             Ok(())
-        })
+        })?;
+        self.render_panes();
+        Ok(())
     }
 
     pub(crate) fn next_tick(&self) -> Option<Instant> {
@@ -348,7 +434,8 @@ impl Instance {
     }
 
     pub(crate) fn tick(&mut self, now: Instant) -> Result<()> {
-        self.turn(|ctx| {
+        let ran = self.turn(|ctx| {
+            let mut ran = false;
             let count = self.state.borrow().timers.len();
             for i in 0..count {
                 let callback = {
@@ -359,14 +446,19 @@ impl Instance {
                     }
                     timer.callback.clone().restore(ctx)?
                 };
+                ran = true;
                 let result = callback.call::<_, ()>(());
                 let mut state = self.state.borrow_mut();
                 let timer = &mut state.timers[i];
                 timer.next = now.max(Instant::now()) + timer.interval;
                 result?;
             }
-            Ok(())
-        })
+            Ok(ran)
+        })?;
+        if ran {
+            self.render_panes();
+        }
+        Ok(())
     }
 }
 

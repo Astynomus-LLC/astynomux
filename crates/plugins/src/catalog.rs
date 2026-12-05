@@ -38,7 +38,7 @@ pub(crate) struct Discovery {
 
 pub(crate) struct Catalog {
     root: PathBuf,
-    packages: Dir,
+    config: Dir,
     control: Dir,
     store: PathBuf,
     policy: PolicyStore,
@@ -54,13 +54,13 @@ impl Catalog {
         let control = files::directory(&config, CONTROL, true)?;
         // Never unlink a lock file: a later opener must lock the same inode.
         let lease = files::lock(&control)?;
-        let packages = files::directory(&config, PACKAGES, false)?;
+        files::directory(&config, PACKAGES, false)?;
         files::directory(&control, "storage", true)?;
         let store = root.join(CONTROL).join("storage");
         let policy = PolicyStore::open(&control)?;
         Ok(Self {
             root,
-            packages,
+            config,
             control,
             store,
             policy,
@@ -98,9 +98,9 @@ impl Catalog {
 
     // Do not run an arbitrary prefix of a truncated listing: an unseen entry
     // may be a duplicate of one we would otherwise activate. Sort only names.
-    fn names(&self) -> Result<Vec<OsString>> {
+    fn names(packages: &Dir) -> Result<Vec<OsString>> {
         let mut names = Vec::new();
-        for entry in self.packages.entries()? {
+        for entry in packages.entries()? {
             ensure!(
                 names.len() < MAX_ENTRIES,
                 "plugin directory exceeds {MAX_ENTRIES} entries"
@@ -117,9 +117,10 @@ impl Catalog {
             errors: Vec::new(),
         };
         let mut seen = BTreeSet::new();
-        for name in self.names()? {
+        let packages = files::open_dir(&self.config, PACKAGES.as_ref())?;
+        for name in Self::names(&packages)? {
             let inspect = (|| -> Result<()> {
-                let Some(input) = Input::open(&self.packages, &name)? else {
+                let Some(input) = Input::open(&packages, &name)? else {
                     return Ok(());
                 };
                 // Reserve the ID even if this descriptor's entry cannot be read.
@@ -165,20 +166,21 @@ impl Catalog {
         }
         let input = Input::open(&parent, name)?.context("select a package folder or a .js file")?;
         let id = input.id();
-        let names = self.names()?;
+        let packages = files::open_dir(&self.config, PACKAGES.as_ref())?;
+        let names = Self::names(&packages)?;
         ensure!(names.len() < MAX_ENTRIES, "plugin directory is full");
         // Reserve both standard installation names, including dangling links,
         // and detect manually installed folders whose basename isn't their id.
         let script_name = format!("{id}.js");
         for dest in [id, script_name.as_str()] {
-            match self.packages.symlink_metadata(dest) {
+            match packages.symlink_metadata(dest) {
                 Err(e) if e.kind() == ErrorKind::NotFound => (),
                 Err(e) => return Err(e.into()),
                 Ok(_) => bail!("plugin install destination '{dest}' already exists"),
             }
         }
         for existing in names {
-            if let Ok(Some(other)) = Input::open(&self.packages, &existing) {
+            if let Ok(Some(other)) = Input::open(&packages, &existing) {
                 ensure!(other.id() != id, "plugin id '{id}' is already installed");
             }
         }
@@ -187,7 +189,7 @@ impl Catalog {
         // could have been removed manually since the last discovery. Clear its
         // authority *before* publishing any bytes, including across a crash.
         self.policy.forget(&self.control, &loaded.package.id)?;
-        loaded.publish(&self.control, &self.packages, &self.root)?;
+        loaded.publish(&self.control, &packages, &self.root)?;
         Ok(loaded.package.id)
     }
 

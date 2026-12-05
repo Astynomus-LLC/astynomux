@@ -782,7 +782,7 @@ impl SessionGrid {
 
 impl Render for SessionGrid {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let c = Chrome::DARK;
+        let c = Chrome::current(cx);
         let cell = cell_size(window);
         let mut page = div()
             .size_full()

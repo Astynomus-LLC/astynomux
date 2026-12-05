@@ -270,3 +270,103 @@ fn menus_reject_invalid_targets_before_activation() {
         assert!(error.contains(expected), "{commands}: {error}");
     }
 }
+
+#[test]
+fn renderer_faults_replace_only_the_faulting_pane_and_recover() -> Result<()> {
+    let dir = TempDir::new()?;
+    let mut vm = load(
+        &dir,
+        r#"
+        let mode = "throw", staleJobRan = false;
+        api.events.subscribe(frame => { mode = frame.mode; });
+        api.panes.registerRenderer("board", "Board", 1, () => {
+          const chip = {type: "status_chip", state: "working"};
+          let last = chip;
+          switch (mode) {
+            case "throw": throw Error("board\nfault");
+            case "timeout": while (true) {}
+            case "malformed": last = {type: "status_chip", state: "idle"}; break;
+            case "wrong-shape": last = {type: "status_chip", state: {done: null}}; break;
+            case "tuple": last = ["text", "not a node"]; break;
+            case "forged": last = {type: "render_error", message: "not from the host"}; break;
+            case "extra": last = {type: "text", text: "ok", href: "bad"}; break;
+            case "missing-command": last = {type: "button", label: "Run", command: "missing"}; break;
+            case "too-large": return {type: "list", children: Array(256).fill(chip)};
+            case "async": Promise.resolve().then(() => { staleJobRan = true }); break;
+            case "host-call": api.status.set("stable", "leaked"); break;
+          }
+          if (staleJobRan) throw Error("a quarantined job ran");
+          return {type: "list", children: [{type: "text", text: "first"}, last]};
+        });
+        api.panes.registerRenderer("sibling", "Sibling", 1, () => ({type: "text", text: mode}));
+        api.status.register("stable", "Stable", "unchanged");
+        "#,
+    )?;
+    let initial = vm.contributions();
+    assert!(
+        matches!(&initial.panes["board"].view, View::RenderError { message } if message.contains("board fault"))
+    );
+    for (mode, diagnostic) in [
+        ("timeout", "deadline"),
+        ("malformed", "idle"),
+        ("wrong-shape", "state string"),
+        ("tuple", "View object"),
+        ("forged", "render_error"),
+        ("extra", "href"),
+        ("missing-command", "missing"),
+        ("too-large", "256 nodes"),
+        ("async", "asynchronous"),
+        ("host-call", "host calls"),
+    ] {
+        vm.event(&json!({"mode": mode}))?;
+        let cut = vm.contributions();
+        assert!(
+            matches!(&cut.panes["board"].view, View::RenderError { message } if message.contains(diagnostic)),
+            "{mode}: {:?}",
+            cut.panes["board"].view
+        );
+        assert!(matches!(&cut.panes["sibling"].view, View::Text {text} if text == mode));
+        assert_eq!(cut.status["stable"].text, "unchanged");
+    }
+    vm.event(&json!({"mode": "healthy"}))?;
+    let cut = vm.contributions();
+    assert!(matches!(&cut.panes["board"].view, View::List { children }
+        if matches!(children.as_slice(), [View::Text { .. }, View::StatusChip { state: astynomux_client::AgentState::Working }])));
+    assert!(matches!(&initial.panes["sibling"].view, View::Text {text} if text == "throw"));
+    Ok(())
+}
+
+#[test]
+fn unsupported_renderer_tree_versions_are_rejected_at_registration() -> Result<()> {
+    let dir = TempDir::new()?;
+    for version in ["2", "'1'", "null"] {
+        let source = format!(
+            "api.panes.registerRenderer('board', 'Board', {version}, () => ({{type:'text', text:'wrong contract'}}))"
+        );
+        let error = load(&dir, &source).err().unwrap();
+        assert!(error.to_string().contains("renderer tree version"));
+    }
+    Ok(())
+}
+
+#[test]
+fn successful_command_and_timer_callbacks_refresh_the_renderer() -> Result<()> {
+    let dir = TempDir::new()?;
+    let mut vm = load(
+        &dir,
+        r#"
+        let phase = "initial";
+        api.panes.registerRenderer("board", "Board", 1, () => ({type: "text", text: phase}));
+        api.commands.register("advance", "Advance", () => { phase = "clicked" });
+        api.timers.every(1000, () => { phase = "ticked" });
+        "#,
+    )?;
+    vm.invoke("advance", &Value::Null)?;
+    let clicked = vm.contributions();
+    vm.tick(vm.next_tick().unwrap())?;
+    assert!(matches!(&clicked.panes["board"].view, View::Text { text } if text == "clicked"));
+    assert!(
+        matches!(&vm.contributions().panes["board"].view, View::Text { text } if text == "ticked")
+    );
+    Ok(())
+}

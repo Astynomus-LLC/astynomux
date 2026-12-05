@@ -1,6 +1,6 @@
 use anyhow::Context as _;
 use astynomux_client::{SessionInfo, SessionView, Settlement, SettlementUndo};
-use gpui::{Corner, Pixels, Point, Render, SharedString, anchored, deferred};
+use gpui::{Corner, Pixels, Point, Render, SharedString, anchored, deferred, uniform_list};
 
 use super::*;
 use crate::chrome::{action, button};
@@ -23,9 +23,9 @@ impl SettlementControls {
             self.menu = None;
         }
         self.requested_undo.retain(|&id, token| {
-            sessions.iter().any(|s| {
-                s.id == id && s.settlement.undo.is_some_and(|undo| undo.token == *token)
-            })
+            sessions
+                .iter()
+                .any(|s| s.id == id && s.settlement.undo.is_some_and(|undo| undo.token == *token))
         });
     }
 }
@@ -80,7 +80,11 @@ pub(super) fn drop_header(settle: bool, c: Chrome, cx: &Context<SessionWindow>) 
         }))
 }
 
-pub(super) fn menu_button(session: u64, view: &WeakEntity<SessionWindow>, c: Chrome) -> Stateful<Div> {
+pub(super) fn menu_button(
+    session: u64,
+    view: &WeakEntity<SessionWindow>,
+    c: Chrome,
+) -> Stateful<Div> {
     let view = view.clone();
     action("session-menu-button", c)
         .occlude()
@@ -105,7 +109,6 @@ pub(super) fn menu_button(session: u64, view: &WeakEntity<SessionWindow>, c: Chr
 enum Change {
     Settle(bool),
     Pin(bool),
-    OptOut(bool),
     Undo(u64),
 }
 
@@ -113,12 +116,30 @@ pub(super) fn unexpired_undo(settlement: Settlement, now: u64) -> Option<Settlem
     settlement.undo.filter(|undo| now < undo.expires_at_ms)
 }
 
+// A row can be clicked after its roster cut was replaced. Never retarget a
+// stale click by list index or invert the daemon's new value a second time.
+pub(super) fn needs_override(view: &SessionView, id: u64, disabled: bool) -> anyhow::Result<bool> {
+    let SessionView::Ready(cut) = view else {
+        anyhow::bail!("The session list is no longer connected.");
+    };
+    let session = cut
+        .sessions
+        .iter()
+        .find(|s| s.id == id)
+        .context("This session no longer exists.")?;
+    Ok(session.settlement.auto_settle_disabled != disabled)
+}
+
 impl SessionWindow {
     fn change_settlement(&mut self, id: u64, change: Change, cx: &mut Context<Self>) {
         let (Some(client), SessionView::Ready(cut)) = (&self.client, &self.view) else {
             return;
         };
-        let Some(settlement) = cut.sessions.iter().find(|s| s.id == id).map(|s| s.settlement)
+        let Some(settlement) = cut
+            .sessions
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.settlement)
         else {
             return;
         };
@@ -126,7 +147,6 @@ impl SessionWindow {
         match change {
             Change::Settle(value) if value != settled => {}
             Change::Pin(value) if !settled && value != settlement.pinned => {}
-            Change::OptOut(value) if value != settlement.auto_settle_disabled => {}
             Change::Undo(token)
                 if now_ms()
                     .and_then(|now| unexpired_undo(settlement, now))
@@ -144,7 +164,6 @@ impl SessionWindow {
             match change {
                 Change::Settle(value) => client.set_settled(id, value).await,
                 Change::Pin(value) => client.set_pinned(id, value).await,
-                Change::OptOut(value) => client.set_auto_settle_disabled(id, value).await,
                 Change::Undo(token) => client.undo_settlement(id, token).await,
             }
         });
@@ -183,11 +202,13 @@ impl SessionWindow {
         let s = info.settlement;
         let settled = s.settled_at_ms.is_some();
         let item = |label, change| {
-            button(label, c).w_full().on_click(cx.listener(move |this, _, _, cx| {
-                this.sidebar.settlement.close_menu();
-                this.change_settlement(id, change, cx);
-                cx.notify();
-            }))
+            button(label, c)
+                .w_full()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.sidebar.settlement.close_menu();
+                    this.change_settlement(id, change, cx);
+                    cx.notify();
+                }))
         };
         let menu = div()
             .id("session-actions")
@@ -213,11 +234,7 @@ impl SessionWindow {
                     if s.pinned { "Unpin" } else { "Pin" },
                     Change::Pin(!s.pinned),
                 ))
-            })
-            .child(item(
-                if s.auto_settle_disabled { "Allow auto-settle" } else { "Disable auto-settle" },
-                Change::OptOut(!s.auto_settle_disabled),
-            ));
+            });
         Some(deferred(
             anchored()
                 .anchor(Corner::TopRight)
@@ -226,6 +243,121 @@ impl SessionWindow {
                 .snap_to_window_with_margin(SM)
                 .child(menu),
         ))
+    }
+
+    pub(crate) fn render_session_overrides(&self, c: Chrome, cx: &Context<Self>) -> Div {
+        let section = div()
+            .flex()
+            .flex_col()
+            .gap(SM)
+            .border_t_1()
+            .border_color(rgb(c.edge))
+            .pt(MD)
+            .child("Automatic settling by session");
+        let hint = |text| {
+            div()
+                .text_size(CAPTION)
+                .text_color(rgb(c.muted))
+                .child(text)
+        };
+        let (SessionView::Ready(cut), Some(_)) = (&self.view, &self.client) else {
+            return section.child(hint("Session overrides require a connected daemon."));
+        };
+        if cut.sessions.is_empty() {
+            return section.child(hint("No sessions."));
+        }
+        let sessions = Arc::clone(&cut.sessions);
+        let count = sessions.len();
+        let enabled = self.settings_dialog.as_ref().is_some_and(|d| !d.saving);
+        let view = cx.weak_entity();
+        let rows = uniform_list("session-overrides", count, move |range, _, _| {
+            range
+                .map(|i| {
+                    let session = &sessions[i];
+                    let id = session.id;
+                    let disabled = session.settlement.auto_settle_disabled;
+                    let view = view.clone();
+                    let toggle = button(if disabled { "Off" } else { "On" }, c)
+                        .id(("session-auto-settle", id))
+                        .bg(rgb(c.canvas))
+                        .map(|b| {
+                            if enabled {
+                                b.tab_index(0)
+                                    .focus(move |s| s.bg(rgb(c.selected)).text_color(rgb(c.ink)))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = view.update(cx, |this, cx| {
+                                            this.save_session_override(id, !disabled, cx)
+                                        });
+                                    })
+                            } else {
+                                b.opacity(0.6).cursor_default()
+                            }
+                        });
+                    div()
+                        .h(ROW)
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(SM)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .child(format!("{} · #{id}", session.name)),
+                        )
+                        .child(toggle)
+                })
+                .collect()
+        })
+        .w_full()
+        .h(ROW * count.min(6) as f32)
+        .flex_none();
+        section
+            .child(hint("On follows the settling rules. Off prevents automatic settling, not manual settling or cleanup."))
+            .child(rows)
+    }
+
+    fn save_session_override(&mut self, id: u64, disabled: bool, cx: &mut Context<Self>) {
+        let Some(dialog) = self.settings_dialog.as_mut().filter(|d| !d.saving) else {
+            return;
+        };
+        match needs_override(&self.view, id, disabled) {
+            Ok(false) => return,
+            Ok(true) => {}
+            Err(e) => {
+                dialog.feedback = Some(Err(format!("Could not change session #{id}: {e:#}")));
+                cx.notify();
+                return;
+            }
+        }
+        let client = self
+            .client
+            .clone()
+            .expect("session overrides require a connected daemon");
+        dialog.saving = true;
+        dialog.feedback = None;
+        let save = self
+            .io
+            .spawn(async move { client.set_auto_settle_disabled(id, disabled).await });
+        cx.spawn(async move |this, cx| {
+            let result = save
+                .await
+                .context("settings worker stopped")
+                .and_then(|r| r);
+            let _ = this.update(cx, |this, cx| {
+                let dialog = this.settings_dialog.as_mut().expect("settings saving");
+                dialog.saving = false;
+                dialog.feedback = Some(
+                    result
+                        .map(|()| "Session override saved.")
+                        .map_err(|e| format!("Could not change session #{id}: {e:#}")),
+                );
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(super) fn settlement_undo(

@@ -22,6 +22,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use astynomux_client::RunningPane;
 use serde_json::Value;
 
 use broker::Broker;
@@ -122,6 +123,7 @@ struct Host {
     reference_error: Option<String>,
     entries: BTreeMap<String, Entry>,
     cut: AgentCut,
+    roster: Option<Vec<RunningPane>>,
     serial: u64,
     problems: Vec<String>,
     feedback: Option<String>,
@@ -139,6 +141,7 @@ impl Host {
             reference_error: None,
             entries: BTreeMap::new(),
             cut: AgentCut::default(),
+            roster: None,
             serial: 0,
             problems: Vec::new(),
             feedback: None,
@@ -254,6 +257,9 @@ impl Host {
                 if !self.has_hooks() {
                     self.cut = AgentCut::default();
                 }
+                if !self.has_roster_hooks() {
+                    self.roster = None;
+                }
                 self.problems = vec![format!("Plugin discovery failed: {error:#}")];
                 return Err(error);
             }
@@ -338,6 +344,13 @@ impl Host {
             && let Some(frame) = self.cut.snapshot()
         {
             instance.event(&frame).context("Initial agent snapshot")?;
+        }
+        if instance.has_roster_hooks()
+            && let Some(rows) = &self.roster
+        {
+            instance
+                .roster(&feed::roster(rows))
+                .context("Initial running pane roster")?;
         }
         if let Some(commit) = staged {
             // Nothing can invoke either VM between this atomic file replace
@@ -624,6 +637,12 @@ impl Host {
             .any(|e| e.live.as_ref().is_some_and(Instance::has_hooks))
     }
 
+    fn has_roster_hooks(&self) -> bool {
+        self.entries
+            .values()
+            .any(|e| e.live.as_ref().is_some_and(Instance::has_roster_hooks))
+    }
+
     fn next_tick(&self) -> Option<Instant> {
         self.entries
             .values()
@@ -636,6 +655,15 @@ impl Host {
             return false;
         };
         self.callbacks(|instance| instance.has_hooks().then(|| instance.event(&json)))
+    }
+
+    fn notify_roster(&mut self, rows: Vec<RunningPane>) -> bool {
+        if self.roster.as_ref() == Some(&rows) {
+            return false;
+        }
+        let json = feed::roster(&rows);
+        self.roster = Some(rows);
+        self.callbacks(|instance| instance.has_roster_hooks().then(|| instance.roster(&json)))
     }
 
     fn tick(&mut self, now: Instant) -> bool {

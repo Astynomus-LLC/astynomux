@@ -22,6 +22,17 @@ fn visible_slots(order: [Slot; 3], panels: bool, browser: bool) -> impl Iterator
     })
 }
 
+// The grid and every live client tile share the remaining axis equally.
+// GPUI reports the final pixel-rounded session rectangle during prepaint.
+fn session_extent(mut grid: Extent, axis: Flow, tiles: usize) -> Extent {
+    let extent = match axis {
+        Flow::Row => &mut grid.width,
+        Flow::Column => &mut grid.height,
+    };
+    *extent = *extent / (1 + tiles) as f32;
+    grid
+}
+
 impl SessionWindow {
     fn needs_titlebar(&self, w: &Window) -> bool {
         cfg!(target_os = "macos")
@@ -56,9 +67,12 @@ impl SessionWindow {
     }
 
     pub(super) fn new_tab_viewport(&self, w: &Window) -> Extent {
-        let expected = self
-            .slot_sizes(w, self.plugins.has_dock(), self.preview.open)
-            .grid;
+        let expected = session_extent(
+            self.slot_sizes(w, self.plugins.has_dock(), self.preview.open)
+                .grid,
+            self.plugins.layout().pane_grid.axis,
+            self.plugins.tiled_panes().count(),
+        );
         self.measured_slot
             .get()
             .filter(|(plan, _)| *plan == expected)
@@ -85,9 +99,7 @@ impl SessionWindow {
                     .window_control_area(WindowControlArea::Drag),
             );
         }
-        if !self.plugins.manager_open()
-            && let Some((source, message)) = self.plugins.issue()
-        {
+        if let Some((source, message)) = self.plugins.issue() {
             page = page.child(
                 div()
                     .id("window-diagnostic")
@@ -100,8 +112,6 @@ impl SessionWindow {
                     .gap(SM)
                     .bg(rgb(c.strip))
                     .text_size(CAPTION)
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, w, cx| this.toggle_plugins(w, cx)))
                     .child(
                         div()
                             .min_w_0()
@@ -110,14 +120,15 @@ impl SessionWindow {
                             .text_color(rgb(c.error))
                             .child(format!("{source}: {message}")),
                     )
-                    .child(div().flex_none().text_color(rgb(c.muted)).child("Details…")),
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(rgb(c.muted))
+                            .child("See Settings"),
+                    ),
             );
         }
-        if self.plugins.manager_open() {
-            page = page.child(self.plugin_page(cx)).child(self.app_bar(c, cx));
-        } else {
-            page = page.child(self.live_workspace(c, w, cx));
-        }
+        page = page.child(self.live_workspace(c, w, cx));
         if !top {
             page = page.child(self.tab_bar(c, w, cx));
         }
@@ -152,11 +163,12 @@ impl SessionWindow {
             .when(column, |d| d.flex_col());
         let visible = visible_slots(pane_grid.order, panels.is_some(), browser.is_some());
         let mut grid_index = 0;
+        let mut tile_count = 0;
         for (index, slot) in visible.enumerate() {
             body = match slot {
                 Slot::Grid => {
                     grid_index = index;
-                    body.child(
+                    let frame = || {
                         div()
                             .flex_1()
                             .min_w_0()
@@ -164,11 +176,23 @@ impl SessionWindow {
                             .flex()
                             .flex_col()
                             .overflow_hidden()
-                            .when(self.task_open && !self.plugins.occupies_workspace(), |d| {
-                                d.p(SM)
-                            })
+                    };
+                    let session_workspace = !self.plugins.occupies_workspace()
+                        && !matches!(self.tabs.current(), Some(tabs::OpenTab::Pane(_)));
+                    let mut group = body.child(
+                        frame()
+                            .when(self.task_open && session_workspace, |d| d.p(SM))
                             .child(self.session_surface(c, cx)),
-                    )
+                    );
+                    if session_workspace {
+                        for (spec, pane) in self.plugins.tiled_panes() {
+                            let card =
+                                plugin_ui::pane_card(gpui::SharedString::new(spec), pane, c, cx);
+                            group = group.child(frame().child(card));
+                            tile_count += 1;
+                        }
+                    }
+                    group
                 }
                 Slot::Panels => {
                     body.children(panels.take().map(|panels| dock(sizes.panels).child(panels)))
@@ -180,9 +204,10 @@ impl SessionWindow {
         }
         let measured = self.measured_slot.clone();
         let grid = self.visible_grid();
+        let expected = session_extent(sizes.grid, pane_grid.axis, tile_count);
         let body = body.on_children_prepainted(move |bounds, w, cx| {
             let actual = bounds[grid_index].size;
-            measured.set(Some((sizes.grid, actual)));
+            measured.set(Some((expected, actual)));
             if let Some(grid) = &grid
                 && grid.read(cx).viewport() != Some(actual)
             {
@@ -303,5 +328,16 @@ mod tests {
         assert!(visible_slots(order, true, false).eq([Slot::Grid, Slot::Panels]));
         assert!(visible_slots(order, false, true).eq([Slot::Browser, Slot::Grid]));
         assert!(visible_slots(order, false, false).eq([Slot::Grid]));
+    }
+
+    #[test]
+    fn client_tiles_leave_the_session_only_its_share_of_the_dock_free_axis() {
+        let room = size(px(600.), px(450.));
+        assert_eq!(session_extent(room, Flow::Row, 2), size(px(200.), px(450.)));
+        assert_eq!(
+            session_extent(room, Flow::Column, 1),
+            size(px(600.), px(225.))
+        );
+        assert_eq!(session_extent(room, Flow::Row, 0), room);
     }
 }

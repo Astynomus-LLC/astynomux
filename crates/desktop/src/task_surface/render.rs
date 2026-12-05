@@ -368,7 +368,7 @@ impl TaskSurface {
 
 impl Render for TaskSurface {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let c = Chrome::DARK;
+        let c = Chrome::current(cx);
         let mut page = div()
             .size_full()
             .min_w_0()

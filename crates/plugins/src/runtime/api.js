@@ -7,6 +7,9 @@
   const {isFinite} = Number;
   const Fail = TypeError;
   const slice = Function.call.bind(String.prototype.slice);
+  // No job queue is ever serviced. Remove the one non-Promise way to enqueue
+  // arbitrary work; the runtime catches all Promise creation, including import().
+  delete globalThis.queueMicrotask;
 
   function encode(value) {
     return stringify(value, (_, v) => {
@@ -56,16 +59,33 @@
     menus: freeze({register: register("menu", "commands",
       "Show an ordered array of 1–128 distinct local command IDs. A selection invokes that command with null args.")}),
     panels: surface("panel", "view", "Register a titled panel from a View tree."),
-    panes: surface("pane", "view", "Register a native desktop pane from a View tree, not a daemon PTY."),
+    panes: freeze({
+      ...surface("pane", "view", "Register a native desktop pane from a View tree, not a daemon PTY."),
+      registerRenderer: method("id, title, treeVersion, fn",
+        "Declare a pane drawn from the View tree returned by `fn()`; pass the number `1` for treeVersion.",
+        (id, title, treeVersion, fn) => {
+          if (treeVersion !== 1) throw new Fail("unsupported renderer tree version (expected 1)");
+          checkFunction(fn);
+          change("renderer", id, title, "", () => encode(sync(fn())));
+        })
+    }),
     status: surface("status", "text", "Register single-line status text (at most 512 UTF-8 bytes, no controls)."),
     themes: freeze({register: register("theme", "colors",
       "Map frame roles (listed below) to `#rrggbb` strings. Missing roles keep their default colors.")}),
     layouts: freeze({register: register("layout", "layout",
       "Select local surfaces with `{pane: id|null, panels: [id, …]}`; no duplicate panels. This is not the window layout file format.")}),
-    events: freeze({subscribe: method("fn", "Receive normalized state frames in `fn(frame)`; see the state reducer below.", fn => {
-      checkFunction(fn);
-      change("event", "", "", "", frame => { sync(fn(frame)); });
-    })}),
+    events: freeze({
+      subscribe: method("fn", "Receive normalized state frames in `fn(frame)`; see the state reducer below.", fn => {
+        checkFunction(fn);
+        change("event", "", "", "", frame => { sync(fn(frame)); });
+      }),
+      subscribeRoster: method("fn",
+        "Receive replacement arrays of running `{session, pane, name, agent, model}` records. IDs are decimal strings; name is the session name. `agent` is true for an ACP primary, bound native adapter, active foreground harness or visible negotiated TSP surface (not a TSP offer). It does not imply a state. `model` is the confirmed ACP ID or visible TSP model name, otherwise null. An unavailable roster is cleared. Join with normalized events by both IDs.",
+        fn => {
+          checkFunction(fn);
+          change("roster", "", "", "", rows => { sync(fn(rows)); });
+        })
+    }),
     timers: freeze({every: method("ms, fn",
       "Call `fn()` serially while enabled. Missed ticks coalesce. Interval: integer 1000–2147483647 ms.", (ms, fn) => {
         checkFunction(fn);

@@ -23,6 +23,7 @@ pub(crate) use disk::{ConfigFiles, ModScan, open_root, write_generated};
 const DEFAULT: &str = "default";
 pub(crate) const DEFAULT_JSON: &str = include_str!("window_config/default.json");
 const MAX_PANELS: usize = 128;
+const MAX_PANE_TILES: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -62,6 +63,14 @@ pub struct PaneGrid {
     #[serde(deserialize_with = "slot_order")]
     #[schemars(extend("uniqueItems" = true))]
     pub order: [Slot; 3],
+    /// Optional native client-side panes tiled after the session grid, along its axis.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "pane_list"
+    )]
+    #[schemars(schema_with = "panes_schema")]
+    pub panes: Vec<String>,
 }
 
 /// Complete window arrangement, independent of the current session or harness.
@@ -145,44 +154,66 @@ fn slot_order<'de, D: Deserializer<'de>>(d: D) -> Result<[Slot; 3], D::Error> {
 }
 
 fn panel_list<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
-    let panels = Vec::<String>::deserialize(d)?;
-    if panels.len() > MAX_PANELS {
+    selectors(d, MAX_PANELS, true)
+}
+
+fn pane_list<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    selectors(d, MAX_PANE_TILES, false)
+}
+
+fn selectors<'de, D: Deserializer<'de>>(
+    d: D,
+    limit: usize,
+    wildcard: bool,
+) -> Result<Vec<String>, D::Error> {
+    let refs = Vec::<String>::deserialize(d)?;
+    if refs.len() > limit {
         return Err(D::Error::custom(format!(
-            "panels exceeds {MAX_PANELS} selectors"
+            "too many surface references (limit {limit})"
         )));
     }
     let mut seen = BTreeSet::new();
-    for selector in &panels {
-        if selector != "*"
-            && !selector.split_once('.').is_some_and(|(owner, panel)| {
-                valid_id(owner.strip_prefix("mod:").unwrap_or(owner)) && valid_id(panel)
+    for selector in &refs {
+        if !(wildcard && selector == "*")
+            && !selector.split_once('.').is_some_and(|(owner, local)| {
+                valid_id(owner.strip_prefix("mod:").unwrap_or(owner)) && valid_id(local)
             })
         {
-            return Err(D::Error::custom(
-                "expected a portable owner.panel, mod:owner.panel or * selector",
-            ));
+            return Err(D::Error::custom(format!(
+                "invalid surface reference '{selector}'"
+            )));
         }
         if !seen.insert(selector) {
             return Err(D::Error::custom(format!(
-                "duplicate panel selector '{selector}'"
+                "duplicate surface reference '{selector}'"
             )));
         }
     }
-    Ok(panels)
+    Ok(refs)
 }
 
 fn panels_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "type": "array", "maxItems": MAX_PANELS, "uniqueItems": true,
+        "items": {"anyOf": [{"const": "*"}, named_reference_schema()]}
+    })
+}
+
+fn panes_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "type": "array", "maxItems": MAX_PANE_TILES, "uniqueItems": true,
+        "items": named_reference_schema()
+    })
+}
+
+fn named_reference_schema() -> Schema {
     // Use plain ECMA patterns + `not`, rather than lookaround (unsupported by
     // some editor regex engines). A device name is illegal on either side.
     let slug = "[a-z][a-z0-9-]{0,47}";
     let device = "(con|prn|aux|nul|com[1-9]|lpt[1-9])";
     json_schema!({
-        "type": "array", "maxItems": MAX_PANELS, "uniqueItems": true,
-        "items": {"anyOf": [
-            {"const": "*"},
-            {"type": "string", "pattern": format!(r"^(mod:)?{slug}\.{slug}$"),
-             "not": {"pattern": format!(r"^(mod:)?{device}\.|\.{device}$|[^a-z0-9.:\-]")}}
-        ]}
+        "type": "string", "pattern": format!(r"^(mod:)?{slug}\.{slug}$"),
+        "not": {"pattern": format!(r"^(mod:)?{device}\.|\.{device}$|[^a-z0-9.:\-]")}
     })
 }
 

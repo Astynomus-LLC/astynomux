@@ -73,7 +73,7 @@ impl PluginUi {
         self.snapshot
             .plugins
             .values()
-            .any(|p| p.loaded && !p.ui.menus.is_empty())
+            .any(|p| p.loaded && (!p.ui.menus.is_empty() || !p.ui.panes.is_empty()))
     }
 }
 
@@ -96,11 +96,12 @@ impl SessionWindow {
     }
 
     pub(crate) fn menu_toggle(&self, c: Chrome, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        (!self.plugins.manager_open() && self.plugins.has_menus()).then(|| {
+        self.plugins.has_menus().then(|| {
             control("open-command-menus", "Menus…", c, cx, |this, _, cx| {
                 this.plugins.menu = MenuPage::List;
                 cx.notify();
             })
+            .debug_selector(|| "open-plugin-menu".into())
             .flex_none()
         })
     }
@@ -109,10 +110,7 @@ impl SessionWindow {
     /// menu, and opening it doesn't resize a running PTY or steal its focus.
     pub(crate) fn open_menu_bar(&self, c: Chrome, cx: &mut Context<Self>) -> Option<Div> {
         let plugins = &self.plugins;
-        if plugins.manager_open()
-            || matches!(plugins.menu, MenuPage::Closed)
-            || !plugins.has_menus()
-        {
+        if matches!(plugins.menu, MenuPage::Closed) || !plugins.has_menus() {
             return None;
         }
         let mut bar = div()
@@ -176,6 +174,24 @@ impl SessionWindow {
         } else {
             let mut index = 0;
             for (owner, p) in plugins.snapshot.plugins.iter().filter(|(_, p)| p.loaded) {
+                for (local, pane) in &p.ui.panes {
+                    let spec: std::sync::Arc<str> = format!("{owner}.{local}").into();
+                    list = list.child(
+                        control(
+                            ("open-plugin-pane", index),
+                            format!("Open {} · {}", owner, pane.title),
+                            c,
+                            cx,
+                            move |this, w, cx| {
+                                this.plugins.menu = MenuPage::Closed;
+                                this.open_plugin_tab(spec.clone(), w, cx);
+                            },
+                        )
+                        .debug_selector(|| format!("open-pane:{owner}.{local}"))
+                        .flex_none(),
+                    );
+                    index += 1usize;
+                }
                 for (local, menu) in &p.ui.menus {
                     let target = Target::new(owner, p.generation, local);
                     list = list.child(

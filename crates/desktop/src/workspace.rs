@@ -8,7 +8,7 @@ use crate::{
         TASK_STACK_WIDTH, TRAFFIC_LIGHT_GUTTER, XL, XS, XXS, action, hint, icon,
     },
     geometry::{new_session_size, sidebar_width},
-    tabs::Tab,
+    tabs::{OpenTab, Tab, TabId},
     terminal_paint::cell_size,
 };
 
@@ -23,7 +23,6 @@ pub(super) fn bind_actions(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(key("cmd-q", "ctrl-shift-q"), Quit, None),
         KeyBinding::new(key("cmd-,", "ctrl-,"), OpenSettings, None),
-        KeyBinding::new(key("cmd-shift-p", "ctrl-shift-p"), OpenPlugins, None),
         KeyBinding::new(key("cmd-t", "ctrl-shift-t"), NewTab, None),
         KeyBinding::new(key("cmd-w", "ctrl-shift-w"), CloseTab, None),
         KeyBinding::new(key("cmd-shift-o", "ctrl-shift-o"), OpenSession, None),
@@ -40,7 +39,6 @@ pub(super) fn bind_actions(cx: &mut App) {
             name: "Astynomux".into(),
             items: vec![
                 MenuItem::action("Settings…", OpenSettings),
-                MenuItem::action("Plugins…", OpenPlugins),
                 MenuItem::separator(),
                 MenuItem::action("Quit Astynomux", Quit),
             ],
@@ -103,9 +101,9 @@ impl SessionWindow {
             if self.task_open {
                 tab.view.task.update(cx, |task, cx| task.show(window, cx));
             }
-            if let Some(index) = self.tabs.open.iter().position(|t| t.session == tab.session) {
-                self.tab_scroll.scroll_to_item(index);
-            }
+        }
+        if let Some(index) = self.tabs.selected {
+            self.tab_scroll.scroll_to_item(index);
         }
         cx.notify();
     }
@@ -159,7 +157,7 @@ impl SessionWindow {
     ) {
         // An agent transition can redisplay an old list while a newly created tab
         // awaits discovery. Only disappearance *from* the roster is a removal.
-        let previous = self.tabs.active;
+        let previous = self.tabs.active().map(|t| t.session);
         let old = match &self.view {
             SessionView::Ready(old) => Some(old),
             _ => None,
@@ -168,11 +166,13 @@ impl SessionWindow {
             self.preview
                 .retain_sessions(old.map(|s| s.sessions.as_ref()), &new.sessions);
             for index in (0..self.tabs.open.len()).rev() {
-                let id = self.tabs.open[index].session;
+                let Some(id) = self.tabs.open[index].session().map(|t| t.session) else {
+                    continue;
+                };
                 if !new.sessions.iter().any(|s| s.id == id)
                     && old.is_none_or(|o| o.sessions.iter().any(|s| s.id == id))
                 {
-                    self.tabs.close(id);
+                    self.tabs.close(&TabId::Session(id));
                 }
             }
         }
@@ -180,15 +180,16 @@ impl SessionWindow {
             self.first_roster = false;
             // Reopen a running workspace before a saved, stopped one. Other
             // sessions remain reachable in Sessions, without opening idle streams.
-            if let Some(info) = new
-                .sessions
-                .iter()
-                .find(|s| s.running == Some(true))
-                .or_else(|| new.sessions.first())
+            if self.tabs.current().is_none()
+                && let Some(info) = new
+                    .sessions
+                    .iter()
+                    .find(|s| s.running == Some(true))
+                    .or_else(|| new.sessions.first())
             {
                 self.attach(info, window, cx);
             }
-        } else if previous != self.tabs.active || old.is_none() {
+        } else if previous != self.tabs.active().map(|t| t.session) || old.is_none() {
             self.reveal(window, cx);
         }
     }
@@ -199,7 +200,7 @@ impl SessionWindow {
         }
         if self.tabs.tab(id).is_some() {
             self.hide_active(window, cx);
-            self.tabs.active = Some(id);
+            self.tabs.select(&TabId::Session(id));
             self.error = None;
             self.reveal(window, cx);
         } else if let SessionView::Ready(s) = &self.view {
@@ -210,15 +211,33 @@ impl SessionWindow {
         }
     }
 
-    pub(super) fn close_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        self.tabs.close(id); // drop only the local pane entities and their observers
+    pub(super) fn open_plugin_tab(&mut self, id: Arc<str>, w: &mut Window, cx: &mut Context<Self>) {
+        self.hide_active(w, cx);
+        self.plugins.leave_workspace();
+        self.tabs.open_pane(id);
         self.error = None;
-        self.reveal(window, cx);
+        self.plugin_workspace_changed(w, cx);
+    }
+
+    fn switch_tab(&mut self, id: &TabId, w: &mut Window, cx: &mut Context<Self>) {
+        self.hide_active(w, cx);
+        self.tabs.select(id);
+        if self.plugins.occupies_workspace() {
+            self.plugins.leave_workspace();
+        }
+        self.error = None;
+        self.plugin_workspace_changed(w, cx);
+    }
+
+    pub(super) fn close_tab(&mut self, id: &TabId, window: &mut Window, cx: &mut Context<Self>) {
+        self.tabs.close(id); // Only local views, never a daemon close request.
+        self.error = None;
+        self.plugin_workspace_changed(window, cx);
     }
 
     pub(super) fn cycle(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.tabs.next(reverse) {
-            self.open_session(id, window, cx);
+            self.switch_tab(&id, window, cx);
         }
     }
 
@@ -236,7 +255,7 @@ impl SessionWindow {
             .map(|n| format!("terminal-{n}"))
             .find(|name| {
                 !snapshot.sessions.iter().any(|s| &s.name == name)
-                    && !self.tabs.open.iter().any(|t| &t.name == name)
+                    && !self.tabs.sessions().any(|t| &t.name == name)
             })
             .unwrap();
         let (cols, rows) = new_session_size(self.new_tab_viewport(window), cell_size(window));
@@ -258,6 +277,7 @@ impl SessionWindow {
                     }
                     Err(e) => this.error = Some(format!("Could not create session: {e:#}")),
                 }
+                this.keep_settings_focus(window, cx);
                 cx.notify();
             });
         })
@@ -284,8 +304,9 @@ impl SessionWindow {
             SessionView::Ready(s) => Some(s),
             _ => None,
         };
-        let has_tabs =
-            snapshot.is_some() && self.tabs.active.is_some() && !self.plugins.occupies_workspace();
+        let has_tabs = snapshot.is_some()
+            && self.tabs.active().is_some()
+            && !self.plugins.occupies_workspace();
         let has_sessions = snapshot.is_some_and(|s| !s.sessions.is_empty());
         let top = self.plugins.layout().tabs == astynomux_plugins::window_config::TabEdge::Top;
         let lights = top && cfg!(target_os = "macos") && !window.is_fullscreen();
@@ -340,18 +361,37 @@ impl SessionWindow {
             .gap(XXS)
             .overflow_x_scroll()
             .track_scroll(&self.tab_scroll);
-        for t in self.tabs.open.iter().filter(|_| snapshot.is_some()) {
-            let id = t.session;
-            let selected = self.tabs.active == Some(id) && !self.plugins.occupies_workspace();
-            let agent = snapshot.is_some_and(|s| {
-                let panes = (id, 0)..=(id, u64::MAX);
-                s.agents.range(panes.clone()).next().is_some()
-                    || s.pane_launches
-                        .range(panes)
-                        .any(|(_, p)| p.configured_agent)
-            });
+        for (i, t) in self.tabs.open.iter().enumerate() {
+            let (title, glyph, tooltip) = match t {
+                OpenTab::Session(t) => {
+                    let agent = snapshot.is_some_and(|s| {
+                        let panes = (t.session, 0)..=(t.session, u64::MAX);
+                        s.agents.range(panes.clone()).next().is_some()
+                            || s.pane_launches
+                                .range(panes)
+                                .any(|(_, p)| p.configured_agent)
+                    });
+                    (
+                        t.name.as_str(),
+                        if agent { Icon::Agent } else { Icon::Terminal },
+                        "Detach tab · leaves the session running",
+                    )
+                }
+                OpenTab::Pane(id) => (
+                    self.plugins.pane_title(id).unwrap_or(id),
+                    Icon::App,
+                    "Close plugin pane tab",
+                ),
+            };
+            let id = t.id();
+            let element_id: gpui::ElementId = match &id {
+                TabId::Session(id) => ("tab", *id).into(),
+                TabId::Pane(id) => gpui::SharedString::new(id.clone()).into(),
+            };
+            let close = id.clone();
+            let selected = self.tabs.selected == Some(i) && !self.plugins.occupies_workspace();
             let tab = div()
-                .id(("tab", id))
+                .id(element_id)
                 .flex_none()
                 .h(ROW)
                 .px(SM)
@@ -364,15 +404,17 @@ impl SessionWindow {
                 .text_color(rgb(c.muted))
                 .when(selected, |t| t.bg(rgb(c.selected)).text_color(rgb(c.ink)))
                 .hover(move |t| t.bg(rgb(c.selected)))
-                .on_click(cx.listener(move |this, _, w, cx| this.open_session(id, w, cx)))
-                .child(icon(
-                    if agent { Icon::Agent } else { Icon::Terminal },
-                    c.muted,
-                ))
-                .child(div().max_w(TAB_LABEL_MAX).truncate().child(t.name.clone()))
+                .on_click(cx.listener(move |this, _, w, cx| this.switch_tab(&id, w, cx)))
+                .child(icon(glyph, c.muted))
                 .child(
                     div()
-                        .id(("detach", id))
+                        .max_w(TAB_LABEL_MAX)
+                        .truncate()
+                        .child(gpui::SharedString::new(title)),
+                )
+                .child(
+                    div()
+                        .id("close-tab")
                         .flex_none()
                         .size(ICON)
                         .flex()
@@ -380,11 +422,11 @@ impl SessionWindow {
                         .justify_center()
                         .rounded(RADIUS)
                         .hover(move |s| s.bg(rgb(c.edge)))
-                        .tooltip(|_, cx| hint("Detach tab · leaves the session running", cx))
+                        .tooltip(move |_, cx| hint(tooltip, cx))
                         .child(icon(Icon::Close, c.muted))
                         .on_click(cx.listener(move |this, _, w, cx| {
                             cx.stop_propagation();
-                            this.close_tab(id, w, cx);
+                            this.close_tab(&close, w, cx);
                         })),
                 );
             strip = strip.child(tab);
@@ -405,21 +447,21 @@ impl SessionWindow {
             .border_color(rgb(c.edge))
             .child(brand)
             .child(strip)
-            .child(
-                tool(
-                    "plugins",
-                    Icon::App,
-                    labels.then_some("Plugins"),
-                    self.plugins.manager_open(),
-                    true,
-                    c,
+            .when(snapshot.is_none() || self.plugins.has_space(), |bar| {
+                // Offline and guest workspaces have no session sidebar.
+                bar.child(
+                    tool(
+                        "open-settings",
+                        Icon::Settings,
+                        Some("Settings"),
+                        false,
+                        true,
+                        c,
+                    )
+                    .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
+                    .on_click(cx.listener(|this, _, w, cx| this.show_settings(w, cx))),
                 )
-                .when(c.accent != Chrome::DARK.accent, |b| {
-                    b.border_b_2().border_color(rgb(c.accent))
-                })
-                .tooltip(|_, cx| hint("Manage desktop plugins", cx))
-                .on_click(cx.listener(|this, _, w, cx| this.toggle_plugins(w, cx))),
-            )
+            })
             .child(
                 tool(
                     "browser",
@@ -500,7 +542,6 @@ impl SessionWindow {
             ))
             .child(div().flex_1())
             .children(self.plugin_status())
-            .child(div().text_color(rgb(c.faint)).child("Commands"))
             .child(if cfg!(target_os = "macos") {
                 "⌘T  New tab"
             } else {

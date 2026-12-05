@@ -178,6 +178,16 @@ impl NativeView {
         Ok(self.view.reload()?)
     }
 
+    pub(super) fn set_covered(&mut self, covered: bool) -> Result<()> {
+        if covered {
+            self.focus_parent()?;
+        }
+        #[cfg(target_os = "linux")]
+        return self.host.set_covered(&self.view, covered);
+        #[cfg(not(target_os = "linux"))]
+        Ok(self.view.set_visible(!covered)?)
+    }
+
     pub(super) fn focus_parent(&self) -> Result<()> {
         #[cfg(target_os = "linux")]
         return self.host.focus_parent();

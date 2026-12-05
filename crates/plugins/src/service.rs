@@ -67,28 +67,33 @@ fn failed(message: String) -> Arc<Snapshot> {
     })
 }
 
-struct Link {
-    frames: mpsc::Receiver<Frame>,
+struct Link<T> {
+    frames: mpsc::Receiver<T>,
     task: JoinHandle<()>,
 }
 
-impl Link {
-    fn start(client: DaemonClient, io: &Handle) -> Self {
-        let (tx, frames) = mpsc::channel(64);
+impl<T> Link<T> {
+    fn start<F: Future<Output = ()> + Send + 'static>(
+        client: DaemonClient,
+        io: &Handle,
+        capacity: usize,
+        follow: impl FnOnce(DaemonClient, mpsc::Sender<T>) -> F,
+    ) -> Self {
+        let (tx, frames) = mpsc::channel(capacity);
         Self {
             frames,
-            task: io.spawn(feed::follow(client, tx)),
+            task: io.spawn(follow(client, tx)),
         }
     }
 }
 
-impl Drop for Link {
+impl<T> Drop for Link<T> {
     fn drop(&mut self) {
         self.task.abort();
     }
 }
 
-async fn receive(link: &mut Option<Link>) -> Option<Frame> {
+async fn receive<T>(link: &mut Option<Link<T>>) -> Option<T> {
     match link {
         Some(link) => link.frames.recv().await,
         None => pending().await,
@@ -132,23 +137,32 @@ async fn serve(
     let mut saves = saves::Saves::start(dir);
     // Edits between opening the catalog and registering directory watches are
     // covered by this cut; later edits must produce a notification.
+    let _ = host.discover(None); // discover records failures in the published snapshot
     host.refresh_config();
     let mut client = connection.borrow_and_update().clone();
     let mut link = None;
-    let mut terminal = false;
+    let mut roster = None;
     let mut repaint = true;
     loop {
         if host.has_hooks() {
             if link.is_none()
-                && !terminal
                 && let Some(client) = client.as_ref()
             {
-                link = Some(Link::start(client.clone(), io));
+                link = Some(Link::start(client.clone(), io, 64, feed::follow));
             }
         } else {
             link = None;
-            terminal = false;
             host.cut = AgentCut::default();
+        }
+        if host.has_roster_hooks() {
+            if roster.is_none()
+                && let Some(client) = client.as_ref()
+            {
+                roster = Some(Link::start(client.clone(), io, 1, feed::follow_roster));
+            }
+        } else {
+            roster = None;
+            host.roster = None;
         }
         if repaint {
             let mut snapshot = host.snapshot();
@@ -169,25 +183,30 @@ async fn serve(
                 host.dispatch(action);
                 true
             }
-            (layouts, mods) = saves.changed() => {
+            (layouts, mods, plugins) = saves.changed() => {
+                if plugins {
+                    let _ = host.discover(None);
+                }
                 host.files_changed(layouts, mods);
                 true
             }
             change = connection.changed() => {
                 if change.is_err() { return }
                 link = None;
-                terminal = false;
+                roster = None;
                 client = connection.borrow_and_update().clone();
                 let changed = if matches!(host.cut, AgentCut::Online(_)) {
                     host.notify(Frame::Disconnected("Daemon connection replaced".into()))
                 } else { false };
                 host.cut = AgentCut::default();
-                changed
+                let cleared = host.roster.is_some() && host.notify_roster(Vec::new());
+                host.roster = None;
+                changed || cleared
             }
-            frame = receive(&mut link) => match frame {
-                Some(frame) => host.notify(frame),
-                None => { link = None; terminal = true; false }
-            },
+            // A terminal reader stays closed until the client or hook lease
+            // changes. A mismatched `None` disables this arm for the select.
+            Some(frame) = receive(&mut link) => host.notify(frame),
+            Some(rows) = receive(&mut roster) => host.notify_roster(rows),
             _ = tick_at(host.next_tick()) => host.tick(Instant::now()),
         };
     }

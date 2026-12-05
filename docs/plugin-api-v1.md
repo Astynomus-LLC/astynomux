@@ -1,15 +1,15 @@
 # Desktop plugin API v1
 
-A plugin runs in the desktop, not in a daemon session. Its contract is the `api` object and the data below, not GPUI entities, harness hooks, or Rust module paths. A change to an existing call, its meaning, or a required field needs a new API major; v1 may gain optional fields and new calls. Unknown manifest API versions do not execute.
+A plugin runs in the desktop, not in a daemon session. API v1 may gain calls and optional fields; changing an existing call or required field needs a new major version. The desktop does not execute unknown API versions.
 
-**Runtime:** embedded [QuickJS](https://bellard.org/quickjs/) through the Rust [`rquickjs` 0.12.2](https://docs.rs/rquickjs/0.12.2/rquickjs/) bindings. Authors get ordinary JavaScript, closures and JSON without Node, browser globals, an external interpreter or a module loader. Each instance has its own heap and interrupt budget; a dedicated desktop worker owns it, never the GPUI render thread. The host and all integrations are Rust; the bundled interpreter is C. This is a better fit here than a system JS engine (different embeddings on three platforms) or a general-purpose native extension ABI (ambient OS authority).
+Scripts run in embedded [QuickJS](https://bellard.org/quickjs/), with ordinary JavaScript and JSON but no Node, browser globals or module loader. Each instance has its own heap and execution budget on a desktop worker.
 
 ## Installation and lifecycle
 
-Open **Plugins** in the desktop. Enter the path to the source folder or a standalone `.js` file, then **Install**. The desktop copies the manifest and its one entry script to `plugins/<id>/` beside the selected daemon config. It never runs the source folder, evaluates a manifest, installs bundled code specially, or downloads dependencies. A standalone `plugins/<id>.js` has that stem as its ID, API 1 and **no permissions**; use a folder to request privileges. Putting a package in the installation folder and choosing **Discover** uses the same loader.
+In **Settings → Plugins**, enter the path to a package folder or standalone `.js` file and choose **Install**. The desktop copies the manifest and entry script to `plugins/<id>/` beside the selected daemon config. A standalone `plugins/<id>.js` uses its filename stem as its ID, API 1 and **no permissions**. Use a package to request privileges. If you place it in the installation folder yourself, choose **Discover**.
 
 - A new install is disabled. **Enable** runs the entry script once, collects its registrations, resolves local references, then publishes them together. A malformed package is diagnosed by name. Conflicting IDs are excluded; a conflicting shortcut fails activation rather than taking another plugin's key.
-- **Disable** unloads the instance. **Reload** explicitly rereads an installed package and constructs a fresh instance; editing its source folder does not edit the installed copy. On restart the desktop rediscovers enabled packages. Separate [single-file mods and window layouts](window-layouts.md) are watched on save. Uncaught event/timer errors stop that instance; the manager shows the error. Command errors are reported to the caller; no operation is retried.
+- **Disable** unloads the instance. **Reload** rereads an installed package. Saving a standalone `plugins/<id>.js` now triggers discovery automatically; a changed enabled script starts a fresh instance, seeded with current daemon cuts. Manifest package subdirectories are not watched. Editing the install source does not edit the installed copy. [Mods and layouts](window-layouts.md) have their own on-save lifecycle. Uncaught event/timer errors stop that instance; command errors go to the caller. Renderer errors are pane-local.
 - **Grant** is a trusted desktop confirmation for *one declared permission*, not a JS function. **Revoke** and grant changes recreate the instance, so a saved function cannot retain an old capability. A stale command or consent gesture is refused. `plugin-host/policy.json` is outside packages; consent is bound to the installed ID, manifest and exact JS bytes. Discovering an edit clears old grants, even if later rolled back. An explicit reinstall starts disabled and untrusted. The private store is separate, keyed by plugin ID.
 - One desktop holds the plugin-host writer lock per config folder. Another desktop can still use daemon sessions without running a duplicate plugin/sync client. **Discover** retries once the lock is free. Use a config directory owned by the desktop user; the host does not defend against a separate program already running with that user's file permissions.
 
@@ -48,13 +48,37 @@ api.events.subscribe(frame => {
 });
 ```
 
-Registrations belong to one enabled instance. Commands receive one JSON argument (`null` if absent) and may return JSON. View buttons and shortcuts can target only commands of that same plugin, not shell actions or another plugin. Panels, panes and status providers **publish** their current value with `set`; painting never runs plugin code. UI nodes are native, inert data: `text`, `button`, `row` and `column`. They contain no HTML, file paths, resource loaders, terminal input or browser navigation. A custom pane is a desktop view, not a PTY created behind the daemon's back. A layout registration selects an existing local pane and list of local panels; it is not the on-disk window layout format. Themes affect frame roles, not the terminal's explicit colors or transcript content.
+Registrations belong to one enabled instance. Commands take one JSON argument and may return JSON. Buttons and shortcuts can target only commands of the same plugin. Publish panel, pane and status updates with `set`; painting never runs JS. Native UI nodes are data, not HTML or terminals. Plugin layouts select local panes and panels; use a [window layout](window-layouts.md) to arrange the workspace. Themes change the frame, not terminal colors or transcripts.
 
 **Call details.** `api.version` is `1`. All functions are synchronous; register commands, shortcuts, subscriptions, timers and providers at top level. Callbacks may change existing panel/pane/status values. Each `register(id,title,…)` ID is local to that capability in that plugin. `keys.bind(chord,command)` accepts one `ctrl-alt-` letter or digit (`w` is reserved); binding a command does not grant a shell action. Command buttons accept optional JSON `args` (default `null`); a shortcut supplies `null`. The trusted command editor accepts a JSON argument, not shell syntax.
 
 A layout takes `{pane: id|null, panels: [id,…]}` (no duplicate panels). `row`/`column` take ordered `children`; a `button` takes `label,command,args?`; `text` takes a string `text`. A tree has at most 256 nodes and 16 levels. The frame color dictionary uses `#rrggbb` and these roles: `canvas`, `strip`, `surface`, `selected`, `edge`, `ink`, `muted`, `focus`, `faint`, `accent`, `teal`, `working`, `attention`, `done`, `blocked`, `error`. Missing roles use the desktop palette; a plugin cannot theme the grant dialog. No markup or network resources are resolved from any presentation value.
 
-**Menus (v1 additive).** `api.menus.register(id,title,commands)` presents an ordered list of 1–128 distinct local command IDs. Selecting an item dispatches that generation's command with `null`. A bad target rejects the registration cut. See the config-root `AGENTS.md` for the function list generated from the same QuickJS `api` object.
+`api.menus.register(id,title,commands)` presents 1–128 distinct local command IDs in order. A selection dispatches the command with `null`. An invalid target prevents activation. For the function list generated by your installed runtime, read `AGENTS.md` beside your config file.
+
+## Native pane renderer v1
+
+`api.panes.registerRenderer(id, title, 1, render)` registers a pane at initialization. The integer is the **element contract version**, independent of the manifest and wire versions. `render()` is a synchronous QuickJS callback on the plugin worker. Return one complete JSON tree. The host checks the entire result before publishing it; a throw, interrupt or invalid element produces a native error in that pane rather than a partial tree. GPUI paints published data, never guest code. A later successful render replaces the error.
+
+```js
+let latest = null;
+api.events.subscribe(f => {
+  if (f.type === "subscribed") latest = f.states.at(-1) ?? null;
+  if (f.type === "agent_event") latest = f.event;
+  if (f.type === "disconnected" ||
+      (f.type === "agent_cleared" && latest?.pane === f.pane)) latest = null;
+});
+api.panes.registerRenderer("latest", "Last observation", 1, () => latest
+  ? {type: "list", children: [{type: "row", children: [
+      {type: "text", text: "Pane " + latest.pane},
+      {type: "status_chip", state: latest.state}
+    ]}]}
+  : {type: "text", text: "No observation"});
+```
+
+`list` takes ordered `children`; `status_chip.state` accepts `working`, `waiting_for_input`, `done`, `blocked` or `error`. Chips use the desktop's labels and semantic colors. Renderers can also return `text`, `button`, `row` and `column` nodes. Keep the tree within the node, depth and guest JSON limits; page large datasets.
+
+The [agent status board](../crates/plugins/examples/agent-status.js) combines activity events with `api.events.subscribeRoster(fn)`. The roster callback receives a **replacement array** of running panes: `{session, pane, name, agent, model}`. IDs are decimal strings; `name` is the session name, `agent` identifies a configured agent launch (not its activity), and `model` can be `null`. Roster and activity updates arrive independently. See [Use the agent status board](window-layouts.md#use-the-agent-status-board) to install it or tile it beside a session.
 
 ## State and authority
 
@@ -70,16 +94,4 @@ HTTP accepts `GET`, `HEAD`, `OPTIONS`, `DELETE`, and `POST`/`PUT`/`PATCH` with a
 
 Each QuickJS runtime has a 16 MiB heap limit and 256 KiB stack limit. Turns have a 250 ms JS execution budget and a 3 s total deadline, checked at VM safe points and broker boundaries; this is not a real-time OS guarantee. Up to 128 registrations per instance, including 16 hooks and 16 timers; timer intervals are integers from 1,000 to 2,147,483,647 ms. No promises/jobs. A turn may make at most 256 host calls, 32 of them broker calls. Guest JSON crossing into the host is limited to 256 KiB. The private store permits 128 keys and 256 KiB total, not paths or ambient file I/O.
 
-**Phase 3 integration.** The sidebar's `DaemonClient::watch` publishes coalescible `SessionView` paints. Event hooks do **not** diff those paints: one separate `DaemonClient::subscribe` socket per interested desktop supplies the atomic `states` cut and ordered `AgentChange::{Transition,Cleared}` frames. It closes with the last listener. A newly enabled instance gets the current cut before its first delta. There is no hook for raw PTY, ACP, TSP or mailbox traffic. `SessionGrid` leaves belong to daemon sessions; a plugin-native pane is a client-side surface, not a new wire `PaneMode`. The actual chrome is `Chrome::DARK` with named frame roles, not a Phase 3 plugin theme registry.
-
-Before the daemon client is available there is no cut. A failed subscription can report `disconnected` before the first successful `subscribed`. `network` allows contact with HTTP services reachable by this user, including localhost; it is not an origin allowlist. See the [end-to-end demo and checks](plugin-core-demo.md).
-
-## Team-sync depth check
-
-Build team sync as an optional plugin against an operator-selected service. The service owns authentication and membership enforcement; the desktop gains neither an account system nor an implicit endpoint.
-
-1. **Join / leave.** A command accepts the service URL, workspace and a one-use enrollment code from the user. With a network grant it can exchange that code over HTTPS for a scoped session token. Keep bearer credentials in instance memory and require reauthentication after unload; the JSON store is not an OS keychain. Show membership in a panel; joining or being an admin is a service decision, not a badge asserted by another desktop.
-2. **Shared state.** Keep replica identity, membership revision, last acknowledged remote cursor and a bounded outbox together in one plugin-private JSON value. Allocate a local sequence and persist the operation *before* sending. Namespace local daemon IDs by replica, and use `(replica,sequence)` as the idempotency key, never the daemon timestamp. Users can edit shared metadata through commands; presentation uses a pane, panel and status provider. Do not synchronize PTY contents, prompts or tokens via the global agent feed.
-3. **Sync in both directions.** Consume the initial cut and upserts/clears. On a fresh cut reconcile the current local replica rather than replaying invented transitions. A timer pulls remote membership and state changes even while local agents are quiet, and drains the outbox using an authorized HTTP request. Persist merged state, acknowledgments and the next cursor together. Retry ambiguous sends with the same key; resolve conflicting writes on the service by revision. A denial or revoked membership stops transmission and is visible locally. No exec permission is needed.
-
-The eight presentation/command/event capabilities alone lack durable local state, user input, an authenticated transport and a wake-up while idle. The JSON store, command argument, explicit HTTP broker (including request headers/body) and lifecycle-owned timer close those gaps. The service, login workflow, conflict policy and team UI are consumers, not core features. No claim of a deployed multi-user system.
+Before the first successful subscription there may be no snapshot: a failed attempt can deliver `disconnected` first. A newly enabled listener gets the current snapshot before its first delta. Hooks do not expose raw PTY, ACP, TSP or mailbox traffic. A `network` grant allows HTTP services reachable by the user, including localhost; it is not an origin allowlist. Private JSON storage is not an OS keychain.

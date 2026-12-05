@@ -38,7 +38,7 @@ pub(crate) fn valid_id(id: &str) -> bool {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum View {
     Text {
         text: String,
@@ -54,6 +54,16 @@ pub enum View {
     },
     Column {
         children: Vec<View>,
+    },
+    List {
+        children: Vec<View>,
+    },
+    StatusChip {
+        state: astynomux_client::AgentState,
+    },
+    #[serde(skip_deserializing)]
+    RenderError {
+        message: String,
     },
 }
 
@@ -119,17 +129,7 @@ fn insert<T>(map: &mut BTreeMap<String, T>, id: &str, v: T) -> Result<()> {
 }
 
 impl View {
-    fn check(
-        &self,
-        depth: usize,
-        count: &mut usize,
-        commands: Option<&BTreeMap<String, String>>,
-    ) -> Result<()> {
-        *count += 1;
-        ensure!(
-            depth <= 16 && *count <= 256,
-            "view exceeds 16 levels or 256 nodes"
-        );
+    fn check(&self, commands: Option<&BTreeMap<String, String>>) -> Result<()> {
         match self {
             Self::Text { text } => ensure!(text.len() <= 16384, "view text exceeds 16 KiB"),
             Self::Button { label, command, .. } => {
@@ -139,18 +139,47 @@ impl View {
                     "unknown local button command: {command}"
                 );
             }
-            Self::Row { children } | Self::Column { children } => {
+            Self::StatusChip { .. } | Self::RenderError { .. } => {}
+            Self::Row { children } | Self::Column { children } | Self::List { children } => {
                 for child in children {
-                    child.check(depth + 1, count, commands)?;
+                    child.check(commands)?;
                 }
             }
         }
         Ok(())
     }
 
-    fn from_value(value: Value, commands: Option<&BTreeMap<String, String>>) -> Result<Self> {
+    pub(super) fn from_value(
+        value: Value,
+        commands: Option<&BTreeMap<String, String>>,
+    ) -> Result<Self> {
+        // Bound the tree before recursive typed deserialization. Serde's enum/struct
+        // visitors also accept positional arrays or externally tagged unit variants;
+        // those aren't the documented JSON node and status shapes.
+        fn shape(value: &Value, depth: usize, nodes: &mut usize) -> Result<()> {
+            *nodes += 1;
+            ensure!(
+                depth <= 16 && *nodes <= 256,
+                "view exceeds 16 levels or 256 nodes"
+            );
+            let kind = value.get("type").and_then(Value::as_str);
+            ensure!(kind.is_some(), "expected a View object with a string type");
+            if kind == Some("status_chip") {
+                ensure!(
+                    value.get("state").is_some_and(Value::is_string),
+                    "expected a normalized agent state string"
+                );
+            }
+            if let Some(children) = value.get("children").and_then(Value::as_array) {
+                for child in children {
+                    shape(child, depth + 1, nodes)?;
+                }
+            }
+            Ok(())
+        }
+        shape(&value, 1, &mut 0)?;
         let view: Self = serde_json::from_value(value)?;
-        view.check(1, &mut 0, commands)?;
+        view.check(commands)?;
         Ok(view)
     }
 }
@@ -225,10 +254,16 @@ impl Contributions {
                     },
                 )
             }
-            "panel" | "pane" => {
+            "panel" | "pane" | "renderer" => {
                 let surface = Surface {
                     title: label.into(),
-                    view: View::from_value(value, None)?,
+                    // Reserve the pane ID during registration. The instance replaces this
+                    // initial tree before its first immutable snapshot is published.
+                    view: if kind == "renderer" {
+                        View::List { children: vec![] }
+                    } else {
+                        View::from_value(value, None)?
+                    },
                 };
                 insert(
                     if kind == "panel" {
@@ -335,7 +370,7 @@ impl Contributions {
             }
         }
         for surface in self.panels.values().chain(self.panes.values()) {
-            surface.view.check(1, &mut 0, Some(&self.commands))?;
+            surface.view.check(Some(&self.commands))?;
         }
         for layout in self.layouts.values() {
             ensure!(

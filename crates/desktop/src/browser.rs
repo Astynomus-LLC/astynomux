@@ -3,6 +3,7 @@ mod native;
 mod sharing;
 
 use crate::{
+    chrome::XXS,
     preview_url::parse_address,
     text_field::{FieldKind, Submit, TextField},
 };
@@ -15,9 +16,7 @@ use native::NativeView;
 pub(super) use sharing::ShareRequested;
 use url::Url;
 
-use crate::chrome::{
-    CAPTION, Chrome, Icon, LINE, MD, MICRO, PANE_RADIUS, SM, XS, XXS, button, icon,
-};
+use crate::chrome::{CAPTION, Chrome, Icon, LINE, MD, MICRO, PANE_RADIUS, SM, XS, button, icon};
 
 pub(super) struct SubmittedUrl(pub Option<Url>);
 
@@ -25,15 +24,17 @@ fn address_text(url: Option<&Url>) -> SharedString {
     url.map_or_else(SharedString::default, |url| url.as_str().to_owned().into())
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Device {
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Device {
     Phone,
     Tablet,
+    #[default]
     Desktop,
 }
 
 impl Device {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Phone => "Phone",
             Self::Tablet => "Tablet",
@@ -87,6 +88,7 @@ pub(super) struct BrowserPane {
     url: Option<Url>,
     address: Entity<TextField>,
     device: Device,
+    covered: bool,
     surface: Surface,
     _submitted: Subscription,
 }
@@ -94,7 +96,12 @@ pub(super) struct BrowserPane {
 impl EventEmitter<SubmittedUrl> for BrowserPane {}
 
 impl BrowserPane {
-    pub(super) fn new(url: Option<Url>, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(
+        url: Option<Url>,
+        device: Device,
+        covered: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let address =
             cx.new(|cx| TextField::new(FieldKind::Address, address_text(url.as_ref()), cx));
         let submitted = cx.subscribe(&address, |pane, field, _: &Submit, cx| {
@@ -126,10 +133,34 @@ impl BrowserPane {
         Self {
             url,
             address,
-            device: Device::Desktop,
+            device,
+            covered,
             surface: Surface::Unmounted,
             _submitted: submitted,
         }
+    }
+
+    pub(super) fn sync_presentation(
+        &mut self,
+        device: Device,
+        covered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.device == device && self.covered == covered {
+            return;
+        }
+        self.device = device;
+        if self.covered != covered {
+            self.covered = covered;
+            if let Surface::Live(live) = &mut self.surface
+                && let Err(error) = live.view.set_covered(covered)
+            {
+                // Never leave a native child intercepting clicks in the settings card.
+                self.surface =
+                    Surface::Failed(format!("Cannot change preview visibility: {error:#}").into());
+            }
+        }
+        cx.notify();
     }
 
     pub(super) fn set_url(&mut self, url: Option<Url>, cx: &mut Context<Self>) {
@@ -167,6 +198,11 @@ impl BrowserPane {
     }
 
     fn place(&mut self, room: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        // The native widget sits above GPUI. While a modal covers it, keep its
+        // document and grant, but don't create, move, or expose a child widget.
+        if self.covered {
+            return;
+        }
         let Some(url) = &self.url else { return };
         let Some(next) = self.device.viewport(room) else {
             self.surface = Surface::Unmounted;
@@ -196,43 +232,30 @@ impl BrowserPane {
 
 impl Render for BrowserPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let c = Chrome::DARK;
-        let mut tools = div()
-            .id("browser-tools")
-            .overflow_x_scroll()
-            .whitespace_nowrap()
-            .flex()
-            .items_center()
-            .gap(XXS)
-            .child(button("Reload", c).on_click(cx.listener(|pane, _, _, cx| {
-                pane.reload();
-                cx.notify();
-            })));
-        for device in [Device::Phone, Device::Tablet, Device::Desktop] {
-            tools = tools.child(
-                button(device.label(), c)
-                    .when(self.device == device, |b| {
-                        b.bg(rgb(c.selected)).text_color(rgb(c.ink))
-                    })
-                    .on_click(cx.listener(move |pane, _, _, cx| {
-                        pane.device = device;
-                        cx.notify();
-                    })),
-            );
-        }
+        let c = Chrome::current(cx);
+        let reload = self.url.is_some() && !matches!(self.surface, Surface::Unmounted);
         let separate = matches!(&self.surface, Surface::Live(live) if live.view.is_window());
-        tools = tools.child(
-            div()
-                .flex_none()
-                .pl(SM)
-                .text_size(MICRO)
-                .text_color(rgb(c.muted))
-                .child(if separate {
-                    "Window".into()
-                } else {
-                    format!("{} px", self.device.width())
-                }),
-        );
+        let tools = self
+            .address_and_sharing(c, cx)
+            .when(reload, |row| {
+                row.child(button("Reload", c).on_click(cx.listener(|pane, _, _, cx| {
+                    pane.reload();
+                    cx.notify();
+                })))
+            })
+            .when(self.url.is_some(), |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_size(MICRO)
+                        .text_color(rgb(c.muted))
+                        .child(if separate {
+                            "Window".into()
+                        } else {
+                            format!("{} px", self.device.width())
+                        }),
+                )
+            });
         let mut body = div()
             .relative()
             .flex_1()
@@ -313,11 +336,10 @@ impl Render for BrowserPane {
                             cx.stop_propagation();
                         }),
                     )
-                    .child(self.address_and_sharing(c, cx))
+                    .child(tools)
                     .when_some(self.share_error(), |bar, error| {
                         bar.child(div().text_color(rgb(c.error)).child(error))
-                    })
-                    .child(tools),
+                    }),
             )
             .child(body)
     }
@@ -328,12 +350,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn device_width_survives_a_narrow_pane_without_overlapping_its_neighbors() {
+    fn saved_device_selects_its_css_width_without_overlapping_neighboring_panes() {
         let room = Bounds::new(point(px(561.), px(126.)), size(px(382.), px(480.)));
-        for device in [Device::Phone, Device::Tablet, Device::Desktop] {
+        for (saved, css_width) in [
+            (r#""phone""#, 390.),
+            (r#""tablet""#, 768.),
+            (r#""desktop""#, 1280.),
+        ] {
+            let device: Device = serde_json::from_str(saved).unwrap();
             let view = device.viewport(room).unwrap();
             assert_eq!(view.bounds, room);
-            assert!((f64::from(view.bounds.size.width) / view.zoom - device.width()).abs() < 1e-9);
+            assert!((f64::from(view.bounds.size.width) / view.zoom - css_width).abs() < 1e-9);
         }
     }
 

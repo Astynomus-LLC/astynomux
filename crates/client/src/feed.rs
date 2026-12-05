@@ -52,6 +52,18 @@ pub struct PaneLaunch {
     pub configured_agent: bool,
 }
 
+/// Presentation metadata only. An exited pane may still have a classified
+/// event but is not a member of the running roster.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunningPane {
+    pub session: u64,
+    pub pane: u64,
+    pub name: Arc<str>,
+    /// Positive launch/foreground or live native UI evidence, not a state observation.
+    pub agent: bool,
+    pub model: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DesktopPolicy {
     pub enabled: bool,
@@ -83,6 +95,41 @@ impl DaemonClient {
     /// Each control transaction uses its own connection, never the subscription socket.
     pub async fn list(&self) -> Result<Vec<SessionInfo>> {
         list_connected(self.connect().await?).await
+    }
+
+    /// Refresh live membership and confirmed models without opening a transcript
+    /// or UI tree. One control socket at a time; a session can vanish between
+    /// list and inspect. Never import inspect's agent state.
+    pub async fn running_panes(&self) -> Result<Vec<RunningPane>> {
+        let mut rows = Vec::new();
+        for session in self.list().await? {
+            if session.running == Some(false) {
+                continue;
+            }
+            let details = match self.inspect(session.id).await {
+                Ok(details) => details,
+                Err(error) if peer_error(&error, "not_found") => continue,
+                Err(error) => return Err(error),
+            };
+            let name: Arc<str> = details.info.name.into();
+            rows.extend(
+                details
+                    .panes
+                    .into_iter()
+                    .filter(|p| p.running)
+                    .map(|p| RunningPane {
+                        session: session.id,
+                        pane: p.metadata.id,
+                        name: name.clone(),
+                        agent: p.metadata.mode == crate::PaneMode::Acp
+                            || p.metadata.adapter.is_some()
+                            || p.foreground.is_some()
+                            || p.tsp_visible,
+                        model: p.model,
+                    }),
+            );
+        }
+        Ok(rows)
     }
 
     /// Probe the 1.2 agent-stream operation. Phase 1's codec accepts additive v1 minors;

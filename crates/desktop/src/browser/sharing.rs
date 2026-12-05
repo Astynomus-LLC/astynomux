@@ -39,7 +39,8 @@ impl BrowserPane {
         let Surface::Live(live) = &mut self.surface else {
             return;
         };
-        if self.url.as_ref() != Some(&request.0)
+        if self.covered
+            || self.url.as_ref() != Some(&request.0)
             || !live.view.agent_shareable()
             || live.access.is_some()
         {
@@ -64,7 +65,11 @@ impl BrowserPane {
                         && let Some(access) = &live.access
                         && Rc::as_ptr(&access.grant) == lease.as_ptr()
                     {
-                        live.view.agent_command(command, send);
+                        if pane.covered {
+                            let _ = send.send(Err(anyhow::anyhow!("Preview is covered by Settings.")));
+                        } else {
+                            live.view.agent_command(command, send);
+                        }
                         return true;
                     }
                     false

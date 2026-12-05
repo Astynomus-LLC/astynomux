@@ -1,6 +1,0 @@
-{"version":{"major":1,"minor":3},"type":"subscribed","states":[{"session":1,"pane":2,"previous":null,"state":"working","timestamp_ms":1796253142230,"source":"pi","confidence":"high"}]}
-{"version":{"major":1,"minor":3},"type":"agent_event","event":{"session":5,"pane":6,"previous":null,"state":"working","timestamp_ms":1796253173591,"source":"pi","confidence":"high"}}
-{"version":{"major":1,"minor":3},"type":"agent_event","event":{"session":5,"pane":6,"previous":"working","state":"waiting_for_input","timestamp_ms":1796253174639,"source":"pi","confidence":"high","detail":"Question"}}
-{"version":{"major":1,"minor":3},"type":"agent_event","event":{"session":5,"pane":6,"previous":"waiting_for_input","state":"working","timestamp_ms":1796253191895,"source":"pi","confidence":"high"}}
-{"version":{"major":1,"minor":3},"type":"agent_event","event":{"session":5,"pane":6,"previous":"working","state":"done","timestamp_ms":1796253192517,"source":"pi","confidence":"high"}}
-{"version":{"major":1,"minor":3},"type":"agent_event","event":{"session":1,"pane":2,"previous":"working","state":"done","timestamp_ms":1796253276324,"source":"pi","confidence":"high"}}

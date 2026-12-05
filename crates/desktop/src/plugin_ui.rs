@@ -1,23 +1,25 @@
 //! Only this desktop-owned UI may install packages and change grants. Rendering and
 //! input routing consult one immutable snapshot; neither path evaluates guest code.
 mod dock;
+#[cfg(test)]
+mod interaction;
 mod manager;
 mod surface;
+
+pub(super) use surface::pane_card;
 
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 use astynomux_plugins::{Action, DesktopPlugins, PluginInfo, Snapshot};
-use gpui::{Context, Entity, KeyDownEvent, KeyUpEvent, Keystroke, Task, Window, prelude::*};
+use gpui::{Context, Entity, Focusable, KeyDownEvent, KeyUpEvent, Keystroke, Task, Window};
 use serde_json::Value;
 use tokio::runtime::Handle;
 
-use crate::{
-    SessionWindow,
-    chrome::Chrome,
-    text_field::{FieldKind, TextField},
-};
+use crate::{SessionWindow, text_field::TextField};
 
-#[derive(Clone, Eq, PartialEq)]
+type ResolvedPane<'a> = (&'a str, u64, &'a astynomux_plugins::Surface);
+
+#[derive(Clone)]
 struct Target {
     plugin: String,
     generation: u64,
@@ -52,7 +54,6 @@ impl Target {
 
 #[derive(Clone, Copy)]
 enum SpaceKind {
-    Pane,
     Panel,
     Layout,
 }
@@ -81,7 +82,6 @@ pub(super) struct PluginUi {
     manager: Option<Manager>,
     space: Option<(Target, SpaceKind)>,
     menu: MenuPage,
-    theme: Option<(Target, Chrome)>,
     diagnostic: Option<String>,
     captured: BTreeSet<String>,
     _updates: Task<()>,
@@ -118,7 +118,6 @@ impl PluginUi {
             manager: None,
             space: None,
             menu: MenuPage::Closed,
-            theme: None,
             diagnostic: None,
             captured: BTreeSet::new(),
             _updates: task,
@@ -129,12 +128,24 @@ impl PluginUi {
         &self.snapshot.window.layout
     }
 
+    pub(super) fn pane_title(&self, spec: &str) -> Option<&str> {
+        let (_, _, surface) = resolve_pane(&self.snapshot, spec)?;
+        Some(&surface.title)
+    }
+
+    pub(super) fn tiled_panes(&self) -> impl Iterator<Item = (&str, ResolvedPane<'_>)> {
+        self.layout()
+            .pane_grid
+            .panes
+            .iter()
+            .filter_map(|spec| Some((spec.as_str(), resolve_pane(&self.snapshot, spec)?)))
+    }
+
     fn pane(&self) -> Option<(&Target, &astynomux_plugins::Surface)> {
         let (t, kind) = self.space.as_ref()?;
         let ui = &t.instance(&self.snapshot)?.ui;
         let id = match kind {
             SpaceKind::Panel => return None,
-            SpaceKind::Pane => &t.local,
             SpaceKind::Layout => ui.layouts[&t.local].pane.as_ref()?,
         };
         Some((t, &ui.panes[id]))
@@ -146,50 +157,58 @@ impl PluginUi {
 
     // A sidebar panel alone does not displace the terminal or its browser.
     pub(super) fn occupies_workspace(&self) -> bool {
-        self.manager_open() || self.pane().is_some()
-    }
-
-    pub(super) fn manager_open(&self) -> bool {
-        self.manager.is_some()
+        self.pane().is_some()
     }
 
     pub(super) fn leave_workspace(&mut self) {
-        self.manager = None;
         self.space = None;
     }
 
-    pub(super) fn chrome(&self) -> Chrome {
-        self.theme
-            .as_ref()
-            .map_or(Chrome::DARK, |(_, chrome)| *chrome)
+    pub(super) fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
     }
+}
+
+// References survive successful reloads; only a button in the resolved tree
+// captures the generation, so an obsolete click cannot reach a new instance.
+fn resolve_pane<'a>(cut: &'a Snapshot, spec: &str) -> Option<ResolvedPane<'a>> {
+    let (owner, local) = spec.split_once('.')?;
+    let (owner, p) = cut.plugins.get_key_value(owner)?;
+    if !p.loaded {
+        return None;
+    }
+    Some((owner, p.generation, p.ui.panes.get(local)?))
 }
 
 impl SessionWindow {
     fn plugin_snapshot(&mut self, next: Arc<Snapshot>, w: &mut Window, cx: &mut Context<Self>) {
         let occupied = self.plugins.occupies_workspace();
         let stale = |t: &Target| t.instance(&next).is_none();
-        if self.plugins.theme.as_ref().is_some_and(|(t, _)| stale(t)) {
-            self.plugins.theme = None;
-        }
         if self.plugins.space.as_ref().is_some_and(|(t, _)| stale(t)) {
             self.plugins.space = None;
         }
         if let Some(m) = &mut self.plugins.manager
-            && m.command.as_ref().is_some_and(|(t, _)| stale(t))
+            && let Some((_, field)) = m.command.take_if(|(t, _)| stale(t))
+            && field.read(cx).focus_handle(cx).is_focused(w)
         {
-            m.command = None;
-            self.focus.focus(w);
+            self.focus_settings(w);
         }
         self.plugins.snapshot = next;
         if occupied != self.plugins.occupies_workspace() {
+            // Updating the backing grid may focus it. Preserve a dialog editor's
+            // caret while still reactivating the terminal after a pane unload.
+            let prior = self.settings_dialog.as_ref().and_then(|_| w.focused(cx));
             self.plugin_workspace_changed(w, cx);
+            if let Some(prior) = prior {
+                prior.focus(w);
+            }
+            self.keep_settings_focus(w, cx);
         } else {
             cx.notify();
         }
     }
 
-    fn plugin_workspace_changed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn plugin_workspace_changed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(w);
         if self.plugins.occupies_workspace() || !matches!(self.view, crate::SessionView::Ready(_)) {
             self.hide_active(w, cx);
@@ -202,19 +221,6 @@ impl SessionWindow {
 
     pub(super) fn back_to_workspace(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.plugins.leave_workspace();
-        self.plugin_workspace_changed(w, cx);
-    }
-
-    pub(super) fn toggle_plugins(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.plugins.manager.take().is_none() {
-            let path = cx.new(|cx| TextField::new(FieldKind::PluginPath, Default::default(), cx));
-            self.plugins.manager = Some(Manager {
-                path,
-                command: None,
-                selected: None,
-                clone_file: None,
-            });
-        }
         self.plugin_workspace_changed(w, cx);
     }
 
@@ -242,13 +248,11 @@ impl SessionWindow {
             return;
         }
         self.plugins.captured.remove(key);
-        if self.plugins.manager_open() || self.plugins.snapshot.plugins.is_empty() {
-            return;
-        }
-        let Some(chord) = shortcut(&e.keystroke) else {
-            return;
-        };
-        let Some(action) = binding(&self.plugins.snapshot, &chord) else {
+        let Some(action) = binding(
+            &self.plugins.snapshot,
+            &e.keystroke,
+            self.settings_dialog.is_some(),
+        ) else {
             return;
         };
         if !e.is_held {
@@ -269,14 +273,18 @@ impl SessionWindow {
     }
 }
 
-fn binding(snapshot: &Snapshot, chord: &str) -> Option<Action> {
+fn binding(snapshot: &Snapshot, stroke: &Keystroke, settings_open: bool) -> Option<Action> {
+    if settings_open || snapshot.plugins.is_empty() {
+        return None;
+    }
+    let chord = shortcut(stroke)?;
     // The host enforces unique live chords. Never cache across instance cuts.
     snapshot
         .plugins
         .iter()
         .filter(|(_, p)| p.loaded)
         .find_map(|(id, p)| {
-            p.ui.keys.get(chord).map(|command| Action::Invoke {
+            p.ui.keys.get(&chord).map(|command| Action::Invoke {
                 id: id.clone(),
                 generation: p.generation,
                 command: command.clone(),
@@ -309,6 +317,7 @@ mod tests {
     fn bindings_follow_the_instance_cut_across_reload_and_unload() {
         let mut cut = Snapshot::default();
         let chord = "ctrl-alt-k";
+        let stroke = Keystroke::parse(chord).unwrap();
         let mut ui = astynomux_plugins::Contributions::default();
         ui.commands.insert("join".into(), "Join".into());
         ui.keys.insert(chord.into(), "join".into());
@@ -325,31 +334,21 @@ mod tests {
                 error: None,
             },
         );
-        assert!(matches!(binding(&cut, chord),
+        assert!(
+            binding(&cut, &stroke, true).is_none(),
+            "no guest command in Settings"
+        );
+        assert!(matches!(binding(&cut, &stroke, false),
             Some(Action::Invoke { id, generation: 5, command, args: Value::Null })
                 if id == "desk" && command == "join"));
         let old = Target::new("desk", 5, "join");
         cut.plugins.get_mut("desk").unwrap().generation = 6;
         assert!(old.instance(&cut).is_none());
         assert!(matches!(
-            binding(&cut, chord),
+            binding(&cut, &stroke, false),
             Some(Action::Invoke { generation: 6, .. })
         ));
         cut.plugins.remove("desk");
-        assert!(binding(&cut, chord).is_none());
-    }
-
-    #[test]
-    fn switching_partial_themes_restores_unmentioned_frame_roles() {
-        let theme = |role: &str, value: &str| astynomux_plugins::Theme {
-            title: "Frame".into(),
-            colors: [(role.into(), value.into())].into(),
-        };
-        let first = Chrome::themed(&theme("accent", "#7fac01"));
-        let next = Chrome::themed(&theme("strip", "#010203"));
-        assert_eq!(first.accent, 0x7fac01);
-        assert_eq!(next.strip, 0x010203);
-        assert_eq!(next.accent, Chrome::DARK.accent);
-        assert_eq!(first.ink, Chrome::DARK.ink);
+        assert!(binding(&cut, &stroke, false).is_none());
     }
 }

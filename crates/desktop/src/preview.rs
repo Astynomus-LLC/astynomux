@@ -43,7 +43,7 @@ impl SessionWindow {
     pub(super) fn toggle_browser(&mut self, cx: &mut Context<Self>) {
         if self.plugins.occupies_workspace()
             || !matches!(self.view, SessionView::Ready(_))
-            || self.tabs.active.is_none()
+            || self.tabs.active().is_none()
         {
             return;
         }
@@ -55,11 +55,17 @@ impl SessionWindow {
     pub(super) fn sync_browser(&mut self, cx: &mut Context<Self>) {
         let selected = self.tabs.active().filter(|_| {
             !self.plugins.occupies_workspace()
-                && self.settings_dialog.is_none()
                 && self.preview.open
                 && matches!(self.view, SessionView::Ready(_))
         });
+        let device = self.settings.preview_device();
+        let covered = self.settings_dialog.is_some();
         if self.preview.mounted.as_ref().map(|m| m.session) == selected.map(|t| t.session) {
+            if let Some(mount) = &self.preview.mounted {
+                mount
+                    .pane
+                    .update(cx, |pane, cx| pane.sync_presentation(device, covered, cx));
+            }
             return;
         }
         if let Some(old) = self.preview.mounted.take() {
@@ -73,7 +79,7 @@ impl SessionWindow {
         let grid = tab.view.grid.clone();
         let typed = self.preview.typed.get(&session);
         let announced = grid.update(cx, |g, cx| g.preview(typed.is_none(), cx));
-        let pane = cx.new(|cx| BrowserPane::new(typed.cloned().or(announced), cx));
+        let pane = cx.new(|cx| BrowserPane::new(typed.cloned().or(announced), device, covered, cx));
         let location = cx.subscribe(&grid, |this, source, found: &AppLocation, cx| {
             if let Some(m) = &this.preview.mounted
                 && m.grid == source

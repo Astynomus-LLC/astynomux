@@ -20,6 +20,7 @@ const MAX_MOD: usize = 256 * 1024;
 pub(super) enum Kind {
     Layout,
     Mod,
+    Example,
 }
 
 impl Kind {
@@ -27,18 +28,19 @@ impl Kind {
         match self {
             Self::Layout => "layouts",
             Self::Mod => "mods",
+            Self::Example => "examples",
         }
     }
     fn extension(self) -> &'static str {
         match self {
             Self::Layout => "json",
-            Self::Mod => "js",
+            Self::Mod | Self::Example => "js",
         }
     }
     fn limit(self) -> usize {
         match self {
             Self::Layout => MAX_LAYOUT,
-            Self::Mod => MAX_MOD,
+            Self::Mod | Self::Example => MAX_MOD,
         }
     }
     fn filename(self, id: &str) -> String {
@@ -54,7 +56,14 @@ pub(super) struct Asset(
     pub(super) &'static str,
     pub(super) &'static str,
 );
-const SHIPPED: &[Asset] = &[Asset(Kind::Layout, DEFAULT, DEFAULT_JSON)];
+const SHIPPED: &[Asset] = &[
+    Asset(Kind::Layout, DEFAULT, DEFAULT_JSON),
+    Asset(
+        Kind::Example,
+        "agent-status",
+        include_str!("../../examples/agent-status.js"),
+    ),
+];
 
 pub fn is_shipped_mod(slug: &str) -> bool {
     SHIPPED.iter().any(|a| a.0 == Kind::Mod && a.1 == slug)
@@ -146,7 +155,7 @@ impl ConfigFiles {
             current: Arc::default(),
             startup: Vec::new(),
         };
-        for kind in [Kind::Layout, Kind::Mod] {
+        for kind in [Kind::Layout, Kind::Mod, Kind::Example] {
             // An existing bad node is not an initialization failure: report
             // its current type on each scan, so replacing it clears the error.
             match config.root.symlink_metadata(kind.directory()) {

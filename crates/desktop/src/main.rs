@@ -51,7 +51,6 @@ actions!(
         PreviousTab,
         OpenSession,
         OpenSettings,
-        OpenPlugins,
         ToggleTask,
         ToggleBrowser,
         SplitRight,
@@ -99,6 +98,8 @@ impl SessionWindow {
     ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window);
+        cx.observe_window_appearance(window, |_, _, cx| cx.notify())
+            .detach();
         let plugins = plugin_ui::PluginUi::new(settings.config_dir(), io.clone(), window, cx);
         let updates = cx.spawn_in(window, async move |this, cx| {
             let client = available.await.ok();
@@ -164,7 +165,7 @@ impl SessionWindow {
             {
                 self.shell_tsp = policy.shell_tsp;
                 let appearance = self.settings.appearance(policy.shell_tsp);
-                for tab in &self.tabs.open {
+                for tab in self.tabs.sessions() {
                     tab.view.grid.update(cx, |grid, cx| {
                         grid.set_appearance(appearance.clone(), window, cx)
                     });
@@ -190,18 +191,20 @@ impl SessionWindow {
 
 impl Render for SessionWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let c = self.plugins.chrome();
+        let c = self.frame_chrome(window);
+        if cx.try_global::<Chrome>() != Some(&c) {
+            cx.set_global(c);
+        }
         let page = div()
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::plugin_key_down))
             .capture_key_up(cx.listener(Self::plugin_key_up))
-            .on_action(cx.listener(|this, _: &OpenPlugins, w, cx| this.toggle_plugins(w, cx)))
             .on_action(cx.listener(|this, _: &NewTab, w, cx| this.new_tab(w, cx)))
             .on_action(cx.listener(|this, _: &CloseTab, w, cx| {
                 if this.plugins.occupies_workspace() {
                     this.back_to_workspace(w, cx);
-                } else if let Some(id) = this.tabs.active {
-                    this.close_tab(id, w, cx);
+                } else if let Some(id) = this.tabs.current().map(tabs::OpenTab::id) {
+                    this.close_tab(&id, w, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &NextTab, w, cx| this.cycle(false, w, cx)))
@@ -242,11 +245,12 @@ impl Render for SessionWindow {
             .text_size(BODY)
             .line_height(LINE);
         let page = self.arrange_window(page, c, window, cx);
-        if let Some(dialog) = self.render_settings(c, cx) {
-            div().relative().size_full().child(page).child(dialog)
-        } else {
-            page
-        }
+        // Keep the workspace in the same element tree when the dialog opens.
+        // Pane and sidebar menus are deferred; the modal must occlude them too.
+        div().relative().size_full().child(page).children(
+            self.render_settings(c, cx)
+                .map(|dialog| gpui::deferred(dialog).with_priority(1)),
+        )
     }
 }
 

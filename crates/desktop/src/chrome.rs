@@ -49,7 +49,39 @@ pub(super) const USER_MESSAGE_WIDTH: f32 = 0.86;
 pub(super) const ART_OPACITY: f32 = 0.18;
 pub(super) const MODAL_SCRIM_OPACITY: f32 = 0.76;
 
-#[derive(Clone, Copy)]
+// Keep the editor, preferences, and plugin role lookup on the same vocabulary.
+macro_rules! frame_roles {
+    ($($variant:ident => $field:ident),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Deserialize, serde::Serialize)]
+        #[serde(rename_all = "lowercase")]
+        pub(super) enum FrameRole { $($variant),+ }
+
+        impl FrameRole {
+            pub const ALL: &[Self] = &[$(Self::$variant),+];
+
+            pub fn name(self) -> &'static str {
+                match self { $(Self::$variant => stringify!($field)),+ }
+            }
+
+            pub fn named(name: &str) -> Option<Self> {
+                match name { $(stringify!($field) => Some(Self::$variant)),+, _ => None }
+            }
+
+            pub fn color(self, frame: &mut Chrome) -> &mut u32 {
+                match self { $(Self::$variant => &mut frame.$field),+ }
+            }
+        }
+    }
+}
+
+frame_roles! {
+    Canvas => canvas, Strip => strip, Surface => surface, Selected => selected,
+    Edge => edge, Ink => ink, Muted => muted, Focus => focus, Faint => faint,
+    Accent => accent, Teal => teal, Working => working, Attention => attention,
+    Done => done, Blocked => blocked, Error => error,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Chrome {
     pub canvas: u32,
     pub strip: u32,
@@ -69,7 +101,13 @@ pub(super) struct Chrome {
     pub error: u32,
 }
 
+impl gpui::Global for Chrome {}
+
 impl Chrome {
+    pub(crate) fn current(cx: &App) -> Self {
+        cx.try_global::<Self>().copied().unwrap_or(Self::DARK)
+    }
+
     pub(super) const DARK: Self = Self {
         strip: 0x0e1311,
         canvas: 0x121815,
@@ -89,38 +127,24 @@ impl Chrome {
         error: 0xee9298,
     };
 
-    pub(super) fn themed(theme: &astynomux_plugins::Theme) -> Self {
-        let mut frame = Self::DARK;
-        for (name, color) in &theme.colors {
-            // The v1 API validates both the role and #rrggbb at registration.
-            let role = match name.as_str() {
-                "canvas" => &mut frame.canvas,
-                "strip" => &mut frame.strip,
-                "surface" => &mut frame.surface,
-                "selected" => &mut frame.selected,
-                "edge" => &mut frame.edge,
-                "ink" => &mut frame.ink,
-                "muted" => &mut frame.muted,
-                "focus" => &mut frame.focus,
-                "faint" => &mut frame.faint,
-                "accent" => &mut frame.accent,
-                "teal" => &mut frame.teal,
-                "working" => &mut frame.working,
-                "attention" => &mut frame.attention,
-                "done" => &mut frame.done,
-                "blocked" => &mut frame.blocked,
-                "error" => &mut frame.error,
-                _ => continue,
-            };
-            if let Some(rgb) = color
-                .strip_prefix('#')
-                .and_then(|s| u32::from_str_radix(s, 16).ok())
-            {
-                *role = rgb;
-            }
-        }
-        frame
-    }
+    pub(super) const LIGHT: Self = Self {
+        strip: 0xe5ebe7,
+        canvas: 0xf0f4f1,
+        surface: 0xffffff,
+        selected: 0xd1e1d7,
+        edge: 0xb9c6bd,
+        ink: 0x1d2922,
+        muted: 0x4e5e53,
+        faint: 0x627067,
+        focus: 0x32617c,
+        accent: 0x70449b,
+        teal: 0x086c60,
+        working: 0x306575,
+        attention: 0x835a08,
+        done: 0x326643,
+        blocked: 0x70449b,
+        error: 0xa13240,
+    };
 
     pub(super) fn activity(self, state: Option<AgentState>) -> (&'static str, u32) {
         match state {
@@ -134,7 +158,35 @@ impl Chrome {
     }
 }
 
-pub(super) fn action(id: &'static str, c: Chrome) -> Stateful<Div> {
+pub(super) fn activity_dot(color: u32, filled: bool) -> Div {
+    div()
+        .flex_none()
+        .size(DOT)
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(color))
+        .when(filled, |dot| dot.bg(rgb(color)))
+}
+
+pub(super) fn status_chip(c: Chrome, state: AgentState) -> Div {
+    let (label, color) = c.activity(Some(state));
+    div()
+        .debug_selector(|| format!("agent-chip:{label}"))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(XS)
+        .px(SM)
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(c.edge))
+        .text_color(rgb(color))
+        .text_size(CAPTION)
+        .child(activity_dot(color, true))
+        .child(label)
+}
+
+pub(super) fn action(id: impl Into<gpui::ElementId>, c: Chrome) -> Stateful<Div> {
     div()
         .id(id)
         .h(XL)
@@ -158,8 +210,8 @@ pub(super) fn button(label: &'static str, c: Chrome) -> Stateful<Div> {
 struct Hint(SharedString);
 
 impl Render for Hint {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let c = Chrome::DARK;
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = Chrome::current(cx);
         div()
             .px(SM)
             .py(XS)

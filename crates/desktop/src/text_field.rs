@@ -17,6 +17,8 @@ pub(super) enum FieldKind {
     FileSlug,
     InactivityDays,
     CleanupDays,
+    FrameColor(&'static str),
+    BackgroundImage,
     #[default]
     Message,
 }
@@ -361,6 +363,8 @@ impl TextField {
                 FieldKind::FileSlug => "New filename without extension…",
                 FieldKind::InactivityDays => "Days",
                 FieldKind::CleanupDays => "Off",
+                FieldKind::FrameColor(_) => "Inherit",
+                FieldKind::BackgroundImage => "No artwork",
                 FieldKind::Message => "Message the agent…",
             }
             .into()
@@ -536,7 +540,13 @@ impl EntityInputHandler for TextField {
 
 impl Render for TextField {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let c = Chrome::DARK;
+        let c = match self.draft.kind {
+            FieldKind::PluginPath
+            | FieldKind::PluginArgs
+            | FieldKind::FileSlug
+            | FieldKind::Message => Chrome::DARK,
+            _ => Chrome::current(cx),
+        };
         let field = cx.entity();
         div()
             .flex()
@@ -551,6 +561,8 @@ impl Render for TextField {
                         FieldKind::FileSlug => "clone-file-name",
                         FieldKind::InactivityDays => "settings-inactivity-days",
                         FieldKind::CleanupDays => "settings-cleanup-days",
+                        FieldKind::FrameColor(role) => role,
+                        FieldKind::BackgroundImage => "settings-background-image",
                         FieldKind::Message => "conversation-message",
                     })
                     .h(XL)

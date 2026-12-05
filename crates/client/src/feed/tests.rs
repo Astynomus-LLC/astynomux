@@ -55,6 +55,8 @@ async fn list_reply(stream: &mut Stream, sessions: Vec<SessionInfo>) {
 fn pane(id: u64, adapter: Option<&str>, executable: Option<&str>) -> PaneInfo {
     PaneInfo {
         foreground: None,
+        model: None,
+        tsp_visible: false,
         metadata: PaneMetadata {
             id,
             mode: Default::default(),
@@ -103,6 +105,55 @@ async fn details_reply(stream: &mut Stream, info: SessionInfo, panes: Vec<PaneIn
     write_reply(stream, &Reply::Session { session })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn running_roster_refreshes_split_pane_models_and_exits_without_state_events() {
+    bounded(async {
+        let (_dir, listener, client) = endpoint();
+        let info = session(1, 3, true);
+        for (model, running) in [
+            (None, true),
+            (Some("atlas/v2"), true),
+            (Some("atlas/v2"), false),
+        ] {
+            let serve = async {
+                let (req, mut socket) = accept(&listener).await;
+                assert!(matches!(req, Request::List));
+                list_reply(&mut socket, vec![session(2, 5, false), info.clone()]).await;
+                let mut socket = inspection(&listener, info.id).await;
+                let mut split = pane(4, Some("codex"), Some("/bin/guessed-model"));
+                split.model = model.map(str::to_owned);
+                split.running = running;
+                let mut primary = pane(3, None, None);
+                primary.metadata.tsp = true;
+                primary.tsp_visible = model.is_some() && running;
+                // Neither an old observation nor the TSP offer proves identity.
+                primary.agent = Some(event(1, 3, None, AgentState::Working));
+                details_reply(&mut socket, info.clone(), vec![primary, split]).await;
+            };
+            let (rows, ()) = tokio::join!(client.running_panes(), serve);
+            let rows = rows.unwrap();
+            let mut expected = vec![RunningPane {
+                session: 1,
+                pane: 3,
+                name: "session-1".into(),
+                model: None,
+                agent: model.is_some() && running,
+            }];
+            if running {
+                expected.push(RunningPane {
+                    session: 1,
+                    pane: 4,
+                    name: "session-1".into(),
+                    model: model.map(str::to_owned),
+                    agent: true,
+                });
+            }
+            assert_eq!(rows, expected);
+        }
+    })
+    .await;
 }
 
 async fn bootstrap(

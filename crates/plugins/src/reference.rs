@@ -21,7 +21,7 @@ This directory belongs to the desktop client. Edit layouts and mods here, not th
 
 1. Clone a layout to a new slug before editing it, e.g. clone `default` to `my-desk` in the desktop, then edit `layouts/my-desk.json`. Clone reads bundled bytes for shipped assets. Do not edit `layouts/default.json` or a shipped mod in place; updates may replace them.
 2. Associate `layouts/*.json` with the config-root `layout-v1.schema.json` in your editor, or validate the file against that schema as a separate input. Keep all fields in the example below. Do **not** add `$schema` or unknown fields. A layout is at most 16 KiB; `panels` has 0–128 distinct entries. Both `layouts/` and `mods/` allow at most 128 directory entries.
-3. Choose `sidebar` (left/right), `tabs` (top/bottom), and `pane_grid.axis` (row/column). `pane_grid.order` must include `grid`, `panels`, and `browser` exactly once. The grid is the live session/task surface; browser is the optional preview. In `panels`, name dock entries in display order, e.g. `mod:notes.summary` for `mods/notes.js` or `desk.summary` for an installed package. `*` expands remaining enabled mod panels. An empty dock collapses.
+3. Choose `sidebar` (left/right), `tabs` (top/bottom), and `pane_grid.axis` (row/column). `pane_grid.order` must include `grid`, `panels`, and `browser` exactly once. The grid is the live session/task surface; browser is the optional preview. To tile an installed plugin pane in the grid, set `pane_grid.panes` to e.g. `["agent-status.board"]`. In `panels`, name dock entries in display order, e.g. `mod:notes.summary` for `mods/notes.js` or `desk.summary` for an installed package. `*` expands remaining enabled mod panels. An empty dock collapses.
 4. Select the layout in the desktop or save `{{"layout":"my-desk"}}` in `window.json` here. Edits to the active layout reload on save. If an edit fails validation, the last working screen stays visible; read the desktop's diagnostic, fix the file and save again.
 
 Shipped default layout:
@@ -32,7 +32,7 @@ Shipped default layout:
 
 ## Add a mod
 
-Create `mods/<slug>.js` or clone an existing mod to a new filename first. A new mod is disabled until you enable it in the desktop. Enabled mods reload on save with fresh JS state and registrations. A disabled mod does not execute. Package installs under `plugins/` have a separate identity and lifecycle: explicitly reload installed packages. A mod is a standalone UTF-8 script (max 256 KiB); no manifest, imports, exec or network permissions. Use relative paths above only when **editing config**: JS has no filesystem API.
+Create `mods/<slug>.js` or clone an existing mod to a new filename first. A new mod is disabled until you enable it in the desktop. Enabled mods reload on save with fresh JS state and registrations. A disabled mod does not execute. Ordinary installed standalone `plugins/<slug>.js` files also reload on save; explicitly reload manifest-based packages. To try a live native pane, install `examples/agent-status.js` with Settings → Plugins, then enable it. A mod is a standalone UTF-8 script (max 256 KiB); no manifest, imports, exec or network permissions. Use relative paths above only when **editing config**: JS has no filesystem API.
 
 Slugs and local registration IDs match `[a-z][a-z0-9-]{{0,47}}`, excluding `con`, `prn`, `aux`, `nul`, `com1`–`com9`, `lpt1`–`lpt9`. Each ID must be unique within its registration kind. Titles and button labels must be nonblank, free of control characters, and at most 160 UTF-8 bytes. Register during top-level initialization. References can point forward within the same instance; unresolved references, duplicate menu commands or conflicting shortcuts prevent activation. Menus, buttons and shortcuts never name shell actions or another owner's command.
 
@@ -51,15 +51,19 @@ api.menus.register("counter", "Counter", ["increment"]);
 
 {methods}
 
-### View values and themes
+### View tree v1 and themes
 
 Pass a plain JSON object in one of these forms (no extra fields):
 
 - `{{"type":"text","text":"Ready"}}` — text up to 16 KiB.
 - `{{"type":"button","label":"Increment","command":"increment","args":null}}` — optional JSON args default to null.
 - `{{"type":"row","children":[…]}}` or `{{"type":"column","children":[…]}}` — ordered array of View objects.
+- `{{"type":"list","children":[…]}}` — vertically arranged list of View objects, in order.
+- `{{"type":"status_chip","state":"working"}}` — native themed chip. Use a normalized state listed below, not a label or color.
 
-A tree has at most 16 levels and 256 nodes. No HTML, scripts or resources are resolved. Publish changes with `set` on an existing pane, panel or status ID. Themes accept only these frame roles: {roles}. They do not override terminal colors or consent UI.
+A tree has at most 16 levels and 256 nodes. No HTML, scripts or resources are resolved. Use `set` on an existing static pane, panel or status ID. Themes accept only these frame roles: {roles}. They do not override terminal colors or consent UI.
+
+For a callback-driven pane, use `api.panes.registerRenderer("board", "Board", 1, () => tree)`. The numeric tree version is separate from the plugin manifest version; unsupported versions are rejected at registration. Reduce events into closure state; return a complete v1 tree synchronously, without host calls. The worker calls each renderer once after initialization, then after successful subscribed events, local commands and due timers. The renderers share one JS time budget equally, with separate interrupts. A throw, timeout or invalid result replaces only that pane with a host error. The next refresh tries it again. Painting uses immutable native data and never calls the renderer.
 
 ### Reduce daemon state frames
 

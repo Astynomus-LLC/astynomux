@@ -9,6 +9,10 @@ use std::{
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::browser::Device;
+use appearance::FrameTheme;
+
+mod appearance;
 mod dialog;
 pub(super) use dialog::SettingsDialog;
 
@@ -23,6 +27,9 @@ pub(super) struct Appearance {
 #[serde(default, deny_unknown_fields)]
 struct Preferences {
     native_ui: bool,
+    preview_device: Device,
+    #[serde(skip_serializing_if = "FrameTheme::is_default")]
+    theme: FrameTheme,
     #[serde(skip_serializing_if = "Option::is_none")]
     background_image: Option<PathBuf>,
 }
@@ -31,6 +38,8 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             native_ui: true,
+            preview_device: Device::Desktop,
+            theme: FrameTheme::default(),
             background_image: None,
         }
     }
@@ -88,9 +97,21 @@ impl Settings {
         self.prefs.native_ui
     }
 
+    pub(crate) fn preview_device(&self) -> Device {
+        self.prefs.preview_device
+    }
+
+    pub(crate) fn save_preview_device(path: PathBuf, device: Device) -> Result<Self> {
+        Self::update(path, |prefs| prefs.preview_device = device)
+    }
+
     fn save_native_ui(path: PathBuf, native_ui: bool) -> Result<Self> {
+        Self::update(path, |prefs| prefs.native_ui = native_ui)
+    }
+
+    fn update(path: PathBuf, apply: impl FnOnce(&mut Preferences)) -> Result<Self> {
         let mut settings = Self::read(path)?;
-        settings.prefs.native_ui = native_ui;
+        apply(&mut settings.prefs);
         let dir = settings
             .path
             .parent()

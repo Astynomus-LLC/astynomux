@@ -22,6 +22,7 @@ fn reload_commits_only_a_complete_selected_layout() -> Result<()> {
     doc.pane_grid = PaneGrid {
         axis: Flow::Column,
         order: [Slot::Browser, Slot::Panels, Slot::Grid],
+        panes: vec!["agent-status.board".into(), "mod:notes.today".into()],
     };
     doc.panels = vec![
         "package.summary".into(),
@@ -254,6 +255,10 @@ fn generated_schema_and_reader_agree_on_v1_structure_and_panel_selectors() -> Re
     assert_eq!(order["uniqueItems"], true);
     assert_eq!(props["panels"]["uniqueItems"], true);
     assert_eq!(props["panels"]["maxItems"], MAX_PANELS);
+    let tiles = &schema["$defs"]["PaneGrid"]["properties"]["panes"];
+    assert_eq!(tiles["maxItems"], MAX_PANE_TILES);
+    assert_eq!(tiles["uniqueItems"], true);
+    assert_eq!(tiles["items"], props["panels"]["items"]["anyOf"][1]);
     let original: Value = serde_json::from_str(DEFAULT_JSON)?;
     let mut doc = original.clone();
     for (key, bad) in [
@@ -295,6 +300,23 @@ fn generated_schema_and_reader_agree_on_v1_structure_and_panel_selectors() -> Re
         );
         doc = original.clone();
     }
+    for bad in [
+        json!(["*"]),
+        json!(["unqualified"]),
+        json!(["agent-status.board", "agent-status.board"]),
+        json!(
+            (0..=MAX_PANE_TILES)
+                .map(|i| format!("pkg.p{i}"))
+                .collect::<Vec<_>>()
+        ),
+    ] {
+        doc["pane_grid"]["panes"] = bad;
+        assert!(
+            serde_json::from_value::<WindowLayout>(doc.clone()).is_err(),
+            "{doc}"
+        );
+    }
+    doc = original.clone();
     assert!(
         parse_document::<WindowLayout>(
             r#"[1,"left","top",{"axis":"row","order":["grid","panels","browser"]},[]]"#

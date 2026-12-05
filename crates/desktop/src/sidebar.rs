@@ -20,8 +20,8 @@ use gpui::{
 use crate::{
     SessionWindow,
     chrome::{
-        CAPTION, Chrome, DOT, FAMILY, FOOTER, HEADER, Icon, LG, LINE, MD, MICRO, RADIUS, ROW, SM,
-        XL, XS, hint, icon,
+        CAPTION, Chrome, FAMILY, FOOTER, HEADER, Icon, LG, LINE, MD, MICRO, RADIUS, ROW, SM, XL,
+        XS, activity_dot, hint, icon,
     },
     geometry::sidebar_width,
 };
@@ -470,7 +470,7 @@ impl SessionWindow {
                 self.open_entry(row, window, cx);
             }
             "escape" => {
-                if let Some(id) = self.tabs.active {
+                if let Some(id) = self.tabs.active().map(|tab| tab.session) {
                     self.open_session(id, window, cx);
                 } else {
                     self.focus.focus(window);
@@ -525,7 +525,7 @@ impl SessionWindow {
                     .tooltip(move |_, cx| hint("New session", cx))
                     .on_click(cx.listener(|this, _, w, cx| this.new_tab(w, cx)))
             });
-        let active = self.tabs.active;
+        let active = self.tabs.active().map(|tab| tab.session);
         let spaces = Rc::clone(&self.sidebar.spaces);
         let cut = Arc::clone(snapshot);
         let this = cx.weak_entity();
@@ -637,15 +637,18 @@ impl SessionWindow {
                 .border_color(rgb(c.edge))
                 .child(
                     crate::chrome::action("desktop-settings", c)
+                        .debug_selector(|| "sidebar-settings".into())
                         .w_full()
                         .h(FOOTER)
                         .px(LG)
                         .gap(SM)
                         .child(icon(Icon::Settings, c.muted))
                         .child("Settings")
+                        // Keep the prior pane's keyboard target for Close; the
+                        // rail normally takes focus during mouse-down.
+                        .on_mouse_down(gpui::MouseButton::Left, |_, w, _| w.prevent_default())
                         .on_click(cx.listener(|this, _, w, cx| this.show_settings(w, cx))),
-                )
-                .child(inactive(Icon::Plus, "Add machine", c)),
+                ),
         )
     }
 }
@@ -672,19 +675,6 @@ fn group_label(label: impl IntoElement, c: Chrome) -> Div {
         .items_center()
         .text_size(MICRO)
         .text_color(rgb(c.muted))
-        .child(label)
-}
-
-fn inactive(glyph: Icon, label: &'static str, c: Chrome) -> Div {
-    div()
-        .h(FOOTER)
-        .px(LG)
-        .flex()
-        .items_center()
-        .gap(SM)
-        .text_size(CAPTION)
-        .text_color(rgb(c.faint))
-        .child(icon(glyph, c.faint))
         .child(label)
 }
 
@@ -842,15 +832,7 @@ fn session_row(
             )
         })
         .when(!settled, |r| {
-            r.child(
-                div()
-                    .flex_none()
-                    .size(DOT)
-                    .rounded_full()
-                    .border_1()
-                    .border_color(rgb(color))
-                    .when(row.state.is_some(), |dot| dot.bg(rgb(color))),
-            )
+            r.child(activity_dot(color, row.state.is_some()))
         })
         .child(settlement::menu_button(row.session, view, c))
 }

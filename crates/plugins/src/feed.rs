@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, mem, sync::Arc, time::Duration};
 
-use astynomux_client::{AgentChange, AgentEvent, DaemonClient, Subscription};
+use astynomux_client::{AgentChange, AgentEvent, DaemonClient, RunningPane, Subscription};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -44,6 +44,34 @@ pub(super) async fn follow(client: DaemonClient, frames: mpsc::Sender<Frame>) {
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+}
+
+/// Independent of the ordered reducer: membership and model changes need not
+/// produce a state transition. No polling unless a live guest opted in.
+pub(super) async fn follow_roster(client: DaemonClient, frames: mpsc::Sender<Vec<RunningPane>>) {
+    loop {
+        let (rows, retry) = match client.running_panes().await {
+            Ok(rows) => (rows, true),
+            Err(error) => (Vec::new(), Subscription::can_resubscribe(&error)),
+        };
+        if frames.send(rows).await.is_err() || !retry {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+pub(super) fn roster(rows: &[RunningPane]) -> Value {
+    Value::Array(
+        rows.iter()
+            .map(|p| {
+                json!({
+                    "session": p.session.to_string(), "pane": p.pane.to_string(),
+                    "name": &*p.name, "agent": p.agent, "model": p.model,
+                })
+            })
+            .collect(),
+    )
 }
 
 #[derive(Default)]

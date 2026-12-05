@@ -263,3 +263,108 @@ async fn saved_layout_and_mod_follow_the_daemon_across_rejected_and_corrected_ed
     daemon.kill().await?;
     Ok(())
 }
+
+fn board(s: &Snapshot) -> Option<&View> {
+    Some(&s.plugins.get("agent-status")?.ui.panes.get("board")?.view)
+}
+
+#[tokio::test]
+async fn shipped_renderer_follows_live_agent_and_recovers_in_place_after_bad_save() -> Result<()> {
+    use astynomux_client::AgentState::*;
+
+    let case = Sandbox::new()?;
+    fs::write(
+        case.config(),
+        "data_dir = 'data'\nsocket_path = 'private/sock'\n",
+    )?;
+    let mut daemon = case.start(Some(&case.config())).await?;
+    let root = case.path("desktop");
+    let (plugins, mut updates) =
+        DesktopPlugins::start(root.clone(), tokio::runtime::Handle::current());
+    plugins.connect(ensure_daemon(Some(&case.config()), DEADLINE).await?);
+    let source = root.join("examples/agent-status.js");
+    until(&mut updates, "shipped install source", |_| source.is_file()).await?;
+    plugins.send(Action::Install(source.clone()))?;
+    until(&mut updates, "disabled installation", |s| {
+        s.plugins.get("agent-status").is_some_and(|p| {
+            !p.loaded && !p.enabled && p.permissions.is_empty() && p.grants.is_empty()
+        })
+    })
+    .await?;
+    plugins.send(Action::Enable("agent-status".into()))?;
+    let empty = |s: &Snapshot| {
+        matches!(board(s), Some(View::Text {text})
+        if text == "No running agents")
+    };
+    until(&mut updates, "empty subscribed board", empty).await?;
+    let id = success(case.cli().args([
+        "create",
+        "field-guide",
+        "--adapter",
+        "pi",
+        "--",
+        env!("CARGO_BIN_EXE_astynomux-cli"),
+        "ingest",
+    ]))
+    .await?;
+    let id = id.trim();
+    until(
+        &mut updates,
+        "configured agent before its first observation",
+        |s| {
+            matches!(board(s), Some(View::List {children})
+            if matches!(children.as_slice(), [View::Row {children}]
+                if matches!(children.as_slice(), [View::Text {text: name}, View::Text {text}, _]
+                    if name.starts_with("field-guide · ") && text == "State not reported")))
+        },
+    )
+    .await?;
+    let row = |s: &Snapshot, expected| {
+        matches!(board(s), Some(View::List {children})
+            if matches!(children.as_slice(), [View::Row {children}]
+                if matches!(children.as_slice(),
+                    [View::Text {text: name}, View::StatusChip {state}, View::Text {text: model}]
+                        if name.starts_with("field-guide · ") && *state == expected
+                            && model == "Model not reported")))
+    };
+    for (input, expected) in [
+        (r#"{"type":"agent_start"}"#, Working),
+        (
+            r#"{"type":"tool_execution_start","toolName":"ask"}"#,
+            WaitingForInput,
+        ),
+        (r#"{"type":"auto_retry_start"}"#, Blocked),
+        (r#"{"type":"auto_retry_end","success":false}"#, Error),
+        (
+            r#"{"type":"agent_end","messages":[{"role":"assistant","stopReason":"stop"}]}"#,
+            Done,
+        ),
+    ] {
+        success(case.cli().args(["send", id, &format!("{input}\r")])).await?;
+        until(&mut updates, &format!("{expected:?} board chip"), |s| {
+            row(s, expected)
+        })
+        .await?;
+    }
+
+    let installed = root.join("plugins/agent-status.js");
+    let broken = r#"api.panes.registerRenderer("board","Agent status",1,()=>{
+        throw Error("board demonstration");
+    });"#;
+    editor_rename(&installed, broken.as_bytes())?;
+    until(&mut updates, "hot-reloaded pane-local error", |s| {
+        s.plugins.get("agent-status").is_some_and(|p| p.loaded && p.error.is_none())
+            && matches!(board(s), Some(View::RenderError {message}) if message.contains("board demonstration"))
+    }).await?;
+    editor_rename(&installed, &fs::read(source)?)?;
+    until(
+        &mut updates,
+        "repaired board seeded from current daemon cut",
+        |s| row(s, Done),
+    )
+    .await?;
+    success(case.cli().args(["kill", id])).await?;
+    until(&mut updates, "cleared board", empty).await?;
+    daemon.kill().await?;
+    Ok(())
+}

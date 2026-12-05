@@ -102,7 +102,8 @@ impl Mounted {
             Self::Conversation(view) => div()
                 .relative()
                 .size_full()
-                .bg(rgb(c.canvas))
+                // Transcript text and artwork are pane content, not frame roles.
+                .bg(rgb(Chrome::DARK.canvas))
                 .when_some(appearance.background.as_ref(), |d, path| {
                     d.child(
                         img(path.clone())

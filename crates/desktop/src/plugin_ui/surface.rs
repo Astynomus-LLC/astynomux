@@ -1,12 +1,16 @@
 //! Declarative guest output is projected into native elements, never interpreted as
 //! markup. The only interactive leaf is an invocation on its emitting instance.
 use astynomux_plugins::{Surface, View};
-use gpui::{AnyElement, Context, Div, FontWeight, Stateful, div, prelude::*, px, rgb};
+use gpui::{
+    AnyElement, Context, Div, ElementId, FontWeight, SharedString, Stateful, div, prelude::*, px,
+    rgb,
+};
 
-use super::{SpaceKind, Target, manager::control};
+use super::{ResolvedPane, SpaceKind, Target, manager::control, resolve_pane};
 use crate::{
     SessionWindow,
-    chrome::{CAPTION, Chrome, FOOTER, LG, MD, MICRO, SM, XS},
+    chrome::{CAPTION, Chrome, FOOTER, LG, MD, MICRO, SM, XS, status_chip},
+    tabs::OpenTab,
 };
 
 impl SessionWindow {
@@ -40,7 +44,6 @@ impl SessionWindow {
             .overflow_hidden();
         let title = match kind {
             SpaceKind::Panel => &ui.panels[&target.local].title,
-            SpaceKind::Pane => &ui.panes[&target.local].title,
             SpaceKind::Layout => &ui.layouts[&target.local].title,
         };
         rail = rail.child(
@@ -87,7 +90,6 @@ impl SessionWindow {
         };
         match kind {
             SpaceKind::Panel => body = body.child(card(&ui.panels[&target.local])),
-            SpaceKind::Pane => {}
             SpaceKind::Layout => {
                 let layout = &ui.layouts[&target.local];
                 for panel in &layout.panels {
@@ -103,29 +105,24 @@ impl SessionWindow {
         c: Chrome,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
-        let (target, pane) = self.plugins.pane()?;
-        Some(
-            div()
-                .id("plugin-pane")
-                .flex_1()
-                .min_w_0()
-                .overflow_y_scroll()
-                .p(LG)
-                .child(
-                    div()
-                        .mb(MD)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(pane.title.clone()),
-                )
-                .child(node(
-                    &pane.view,
-                    &target.plugin,
-                    target.generation,
-                    c,
-                    &mut 0,
-                    cx,
-                )),
-        )
+        if let Some((target, surface)) = self.plugins.pane() {
+            return Some(pane_card(
+                "plugin-layout-pane",
+                (&target.plugin, target.generation, surface),
+                c,
+                cx,
+            ));
+        }
+        let OpenTab::Pane(id) = self.tabs.current()? else {
+            return None;
+        };
+        let key = SharedString::new(id.clone());
+        Some(match resolve_pane(&self.plugins.snapshot, id) {
+            Some(pane) => pane_card(key, pane, c, cx),
+            None => div().id(key).p(LG).text_color(rgb(c.muted)).child(format!(
+                "Pane unavailable: {id}. Enable its provider in Settings → Plugins."
+            )),
+        })
     }
 
     pub(crate) fn plugin_status(&self) -> Option<Stateful<Div>> {
@@ -185,6 +182,39 @@ impl SessionWindow {
     }
 }
 
+pub(crate) fn pane_card(
+    id: impl Into<ElementId>,
+    (owner, generation, pane): ResolvedPane<'_>,
+    c: Chrome,
+    cx: &mut Context<SessionWindow>,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(|| format!("pane-view:{owner}:{}", pane.title))
+        // A click here must stop typing in a neighboring terminal. Native
+        // session topology actions must not target the PTY behind this tile.
+        .focusable()
+        .border_1()
+        .border_color(rgb(c.edge))
+        .focus(move |s| s.border_color(rgb(c.focus)))
+        .on_action(|_: &crate::ClosePane, _, cx| cx.stop_propagation())
+        .on_action(|_: &crate::SplitRight, _, cx| cx.stop_propagation())
+        .on_action(|_: &crate::SplitDown, _, cx| cx.stop_propagation())
+        .size_full()
+        .min_w_0()
+        .min_h_0()
+        .overflow_y_scroll()
+        .bg(rgb(c.surface))
+        .p(LG)
+        .child(
+            div()
+                .mb(MD)
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(pane.title.clone()),
+        )
+        .child(node(&pane.view, owner, generation, c, &mut 0, cx))
+}
+
 pub(super) fn panel_card(
     surface: &Surface,
     owner: &str,
@@ -219,6 +249,30 @@ fn node(
 ) -> AnyElement {
     match view {
         View::Text { text } => div().min_w_0().child(text.clone()).into_any_element(),
+        View::StatusChip { state } => status_chip(c, *state).into_any_element(),
+        View::RenderError { message } => div()
+            .debug_selector(|| "pane-render-error".into())
+            .p(SM)
+            .border_1()
+            .border_color(rgb(c.error))
+            .text_color(rgb(c.error))
+            .child("Pane render failed")
+            .child(div().text_color(rgb(c.ink)).child(message.clone()))
+            .into_any_element(),
+        View::List { children } => {
+            let mut list = div().w_full().min_w_0().flex().flex_col();
+            for child in children {
+                list = list.child(
+                    div()
+                        .w_full()
+                        .py(XS)
+                        .border_b_1()
+                        .border_color(rgb(c.edge))
+                        .child(node(child, owner, generation, c, index, cx)),
+                );
+            }
+            list.into_any_element()
+        }
         View::Button {
             label,
             command,

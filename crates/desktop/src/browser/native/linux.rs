@@ -32,6 +32,7 @@ enum Presentation {
     Companion {
         window: gtk::Window,
         css_width: Rc<Cell<f64>>,
+        restore_visible: bool,
     },
 }
 
@@ -130,6 +131,7 @@ impl Host {
                 Presentation::Companion {
                     window: companion,
                     css_width,
+                    restore_visible: false,
                 },
             )
         };
@@ -199,6 +201,26 @@ impl Host {
         }
         // On Wayland the click in the shell already transferred keyboard focus
         // between toplevels; an application cannot force the compositor's focus.
+        Ok(())
+    }
+
+    pub(super) fn set_covered(&mut self, view: &WebView, covered: bool) -> Result<()> {
+        match &mut self.presentation {
+            Presentation::X11 { .. } => view.set_visible(!covered)?,
+            Presentation::Companion {
+                window,
+                restore_visible,
+                ..
+            } => {
+                if covered {
+                    // Don't reopen a companion that the user had already closed.
+                    *restore_visible = window.is_visible();
+                    window.hide();
+                } else if *restore_visible {
+                    window.show();
+                }
+            }
+        }
         Ok(())
     }
 

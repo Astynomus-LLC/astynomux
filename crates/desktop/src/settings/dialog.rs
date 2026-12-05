@@ -8,27 +8,40 @@ use gpui::{
 use crate::{
     SessionWindow,
     chrome::{
-        BODY, CAPTION, Chrome, LG, LINE, MD, MODAL_SCRIM_OPACITY, PANE_RADIUS, SM, TASK_STACK_WIDTH,
-        action,
+        BODY, CAPTION, Chrome, LG, LINE, MD, MODAL_SCRIM_OPACITY, PANE_RADIUS, SM,
+        TASK_STACK_WIDTH, action,
     },
     text_field::{FieldKind, TextField},
 };
 
-use super::Settings;
+use super::{Settings, appearance::AppearanceEditor};
+use crate::browser::Device;
 
 const MAX_DAYS: u32 = 3650;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    General,
+    Appearance,
+    Plugins,
+    Settling,
+}
+
 pub(crate) struct SettingsDialog {
-    focus: FocusHandle,
+    pub(super) focus: FocusHandle,
+    section: Section,
+    pub(super) appearance: AppearanceEditor,
     close: FocusHandle,
     previous_focus: Option<FocusHandle>,
+    _contain_focus: gpui::Subscription,
     _load: Option<Task<()>>,
     settling: SettlingEditor,
-    saving: bool,
-    feedback: Option<Result<&'static str, String>>,
+    pub(crate) saving: bool,
+    pub(crate) feedback: Option<Result<&'static str, String>>,
 }
 
 enum SettlingEditor {
+    NotLoaded,
     Loading,
     Unavailable(String),
     Ready(RulesDraft),
@@ -54,7 +67,8 @@ impl RulesDraft {
             cleanup: cx.new(|cx| {
                 TextField::new(
                     FieldKind::CleanupDays,
-                    rules.cleanup_after_days
+                    rules
+                        .cleanup_after_days
                         .map_or_else(String::new, |days| days.to_string())
                         .into(),
                     cx,
@@ -70,11 +84,9 @@ impl RulesDraft {
         )
         .context("Inactivity")?
         .context("Enter inactivity days (0 to turn off).")?;
-        let cleanup_after_days = parse_days(
-            self.cleanup.read(cx).value(),
-            self.rules.cleanup_after_days,
-        )
-        .context("Cleanup after settling")?;
+        let cleanup_after_days =
+            parse_days(self.cleanup.read(cx).value(), self.rules.cleanup_after_days)
+                .context("Cleanup after settling")?;
         Ok(SettlingRules {
             inactivity_days,
             cleanup_after_days,
@@ -106,18 +118,35 @@ impl SessionWindow {
         }
         let previous_focus = window.focused(cx);
         let focus = cx.focus_handle().tab_index(-1);
+        // A pane inspection can finish while editing. Don't route the next
+        // keystroke behind the modal, but leave native prompts alone.
+        let contain_focus = cx.on_focus_out(&focus, window, |this, _, w, cx| {
+            if this.focus.contains_focused(w, cx) || this.focus.is_focused(w) {
+                this.focus_settings(w);
+            }
+        });
         focus.focus(window);
+        self.start_plugin_settings(cx);
         self.settings_dialog = Some(SettingsDialog {
             focus,
+            section: Section::General,
+            appearance: AppearanceEditor::new(&self.settings, cx),
             close: cx.focus_handle().tab_index(1).tab_stop(true),
             previous_focus,
+            _contain_focus: contain_focus,
             _load: None,
-            settling: SettlingEditor::Loading,
+            settling: SettlingEditor::NotLoaded,
             saving: false,
             feedback: None,
         });
         self.sync_browser(cx);
-        self.load_settling_rules(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn focus_settings(&self, window: &mut Window) {
+        if let Some(dialog) = &self.settings_dialog {
+            dialog.focus.focus(window);
+        }
     }
 
     pub(crate) fn keep_settings_focus(&self, window: &mut Window, cx: &Context<Self>) {
@@ -129,10 +158,11 @@ impl SessionWindow {
         }
     }
 
-    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dialog) = self.settings_dialog.take_if(|dialog| !dialog.saving) else {
             return;
         };
+        self.end_plugin_settings();
         let focus = dialog
             .previous_focus
             .as_ref()
@@ -156,12 +186,17 @@ impl SessionWindow {
         dialog.settling = SettlingEditor::Loading;
         let load = self.io.spawn(async move { client.settling_rules().await });
         dialog._load = Some(cx.spawn_in(window, async move |this, cx| {
-            let rules = load.await.context("settings worker stopped").and_then(|r| r);
+            let rules = load
+                .await
+                .context("settings worker stopped")
+                .and_then(|r| r);
             let _ = this.update(cx, |this, cx| {
                 if let Some(dialog) = &mut this.settings_dialog {
                     dialog.settling = match rules {
                         Ok(rules) => SettlingEditor::Ready(RulesDraft::new(rules, cx)),
-                        Err(e) => SettlingEditor::Unavailable(format!("Could not load settling rules: {e:#}")),
+                        Err(e) => SettlingEditor::Unavailable(format!(
+                            "Could not load settling rules: {e:#}"
+                        )),
                     };
                     cx.notify();
                 }
@@ -170,7 +205,39 @@ impl SessionWindow {
         cx.notify();
     }
 
-    fn toggle_native_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn apply_desktop_settings(
+        &mut self,
+        settings: Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let native_changed = settings.native_ui() != self.settings.native_ui();
+        let preview_changed = settings.preview_device() != self.settings.preview_device();
+        let art_changed = settings.prefs.background_image != self.settings.prefs.background_image;
+        self.settings = settings;
+        if native_changed && self.policy.send(self.settings.native_ui()).is_ok() {
+            self.set_view(SessionView::Connecting, window, cx);
+        } else if art_changed {
+            let appearance = self.settings.appearance(self.shell_tsp);
+            for tab in self.tabs.sessions() {
+                tab.view.grid.update(cx, |grid, cx| {
+                    grid.set_appearance(appearance.clone(), window, cx)
+                });
+            }
+        }
+        if preview_changed {
+            self.sync_browser(cx);
+        }
+        self.keep_settings_focus(window, cx);
+        cx.notify();
+    }
+
+    fn save_general(
+        &mut self,
+        device: Option<Device>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(dialog) = self.settings_dialog.as_mut().filter(|d| !d.saving) else {
             return;
         };
@@ -179,23 +246,30 @@ impl SessionWindow {
         dialog.focus.focus(window);
         let enabled = !self.settings.native_ui();
         let path = self.settings.path.clone();
-        let save = self.io.spawn_blocking(move || Settings::save_native_ui(path, enabled));
+        let save = self.io.spawn_blocking(move || match device {
+            Some(device) => Settings::save_preview_device(path, device),
+            None => Settings::save_native_ui(path, enabled),
+        });
         cx.spawn_in(window, async move |this, cx| {
-            let saved = save.await.context("desktop settings worker stopped").and_then(|r| r);
+            let saved = save
+                .await
+                .context("desktop settings worker stopped")
+                .and_then(|r| r);
             let _ = this.update_in(cx, |this, window, cx| {
+                let feedback = match saved {
+                    Ok(settings) => {
+                        this.apply_desktop_settings(settings, window, cx);
+                        Ok(if device.is_some() {
+                            "Preview size saved."
+                        } else {
+                            "Native agent UI preference saved."
+                        })
+                    }
+                    Err(e) => Err(format!("Could not save preference: {e:#}")),
+                };
                 let dialog = this.settings_dialog.as_mut().expect("settings saving");
                 dialog.saving = false;
-                dialog.feedback = Some(match saved {
-                    Ok(settings) => {
-                        this.settings = settings;
-                        this.error = None;
-                        Ok("Native agent UI preference saved.")
-                    }
-                    Err(e) => Err(format!("Could not change native UI: {e:#}")),
-                });
-                if matches!(dialog.feedback, Some(Ok(_))) && this.policy.send(enabled).is_ok() {
-                    this.set_view(SessionView::Connecting, window, cx);
-                }
+                dialog.feedback = Some(feedback);
                 cx.notify();
             });
         })
@@ -235,9 +309,14 @@ impl SessionWindow {
         dialog.saving = true;
         dialog.feedback = None;
         dialog.focus.focus(window);
-        let save = self.io.spawn(async move { client.set_settling_rules(rules).await });
+        let save = self
+            .io
+            .spawn(async move { client.set_settling_rules(rules).await });
         cx.spawn(async move |this, cx| {
-            let saved = save.await.context("settings worker stopped").and_then(|r| r);
+            let saved = save
+                .await
+                .context("settings worker stopped")
+                .and_then(|r| r);
             let _ = this.update(cx, |this, cx| {
                 let dialog = this.settings_dialog.as_mut().expect("settings saving");
                 dialog.saving = false;
@@ -290,11 +369,77 @@ impl SessionWindow {
         cx.stop_propagation();
     }
 
+    fn select_section(&mut self, section: Section, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.settings_dialog.as_mut().filter(|d| !d.saving) else {
+            return;
+        };
+        if dialog.section != section {
+            dialog.section = section;
+            dialog.feedback = None;
+            dialog.focus.focus(w);
+            if section == Section::Settling && matches!(dialog.settling, SettlingEditor::NotLoaded)
+            {
+                self.load_settling_rules(w, cx);
+            }
+            cx.notify();
+        }
+    }
+
     pub(crate) fn render_settings(&self, c: Chrome, cx: &mut Context<Self>) -> Option<Div> {
         let dialog = self.settings_dialog.as_ref()?;
         let enabled = !dialog.saving;
-        let native_ui = self.settings.native_ui();
+        let mut navigation = div().flex_none().flex().flex_wrap().gap(SM);
+        for (section, label) in [
+            (Section::General, "General"),
+            (Section::Appearance, "Appearance"),
+            (Section::Plugins, "Plugins"),
+            (Section::Settling, "Settling"),
+        ] {
+            navigation = navigation.child(
+                setting_button(label, label, enabled, c)
+                    .when(section == dialog.section, |d| {
+                        d.bg(rgb(c.selected)).text_color(rgb(c.ink))
+                    })
+                    .when(enabled, |d| {
+                        d.on_click(
+                            cx.listener(move |this, _, w, cx| this.select_section(section, w, cx)),
+                        )
+                    }),
+            );
+        }
+        let body = match dialog.section {
+            Section::General => {
+                let mut devices = div().flex().flex_wrap().gap(SM);
+                for device in [Device::Phone, Device::Tablet, Device::Desktop] {
+                    devices = devices.child(
+                        setting_button(device.label(), device.label(), enabled, c)
+                            .when(self.settings.preview_device() == device, |d| {
+                                d.bg(rgb(c.selected)).text_color(rgb(c.ink))
+                            })
+                            .when(enabled && self.settings.preview_device() != device, |d| {
+                                d.on_click(cx.listener(move |this, _, w, cx| {
+                                    this.save_general(Some(device), w, cx)
+                                }))
+                            }),
+                    );
+                }
+                div().flex().flex_col().gap(MD)
+                    .child(settings_row("Native agent UI", "Use native conversations and supported terminal surfaces. Turn off for plain terminal launches.",
+                        setting_button("native-ui", on_off(self.settings.native_ui()), enabled, c)
+                            .when(enabled, |d| d.on_click(cx.listener(|this, _, w, cx| this.save_general(None, w, cx)))), c))
+                    .child(settings_row("Browser preview size", "Layout width for browser previews.", devices, c))
+            }
+            Section::Appearance => self.render_appearance(c, cx),
+            Section::Plugins => self.plugin_page(cx),
+            Section::Settling => div()
+                .flex()
+                .flex_col()
+                .gap(MD)
+                .child(self.render_settling_editor(dialog, c, cx))
+                .child(self.render_session_overrides(c, cx)),
+        };
         let close = setting_button("close-settings", "Close", enabled, c)
+            .debug_selector(|| "settings-close".into())
             .track_focus(&dialog.close)
             .tab_index(1)
             .when(enabled, |d| {
@@ -304,8 +449,9 @@ impl SessionWindow {
             .id("settings-card")
             .w_full()
             .max_w(TASK_STACK_WIDTH)
+            .h(px(490.))
             .max_h(relative(1.))
-            .overflow_y_scroll()
+            .overflow_hidden()
             .rounded(PANE_RADIUS)
             .border_1()
             .border_color(rgb(c.edge))
@@ -315,22 +461,32 @@ impl SessionWindow {
             .flex_col()
             .gap(MD)
             .child(
-                div().flex().justify_between().items_center().child("Settings").child(close),
+                div()
+                    .flex_none()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .child("Settings")
+                    .child(close),
             )
-            .child(settings_row(
-                "Native agent UI",
-                "Applies to new harness launches; running agents stay open.",
-                setting_button("native-ui", on_off(native_ui), enabled, c).when(enabled, |d| {
-                    d.on_click(cx.listener(|this, _, w, cx| this.toggle_native_ui(w, cx)))
-                }),
-                c,
-            ))
-            .child(div().border_t_1().border_color(rgb(c.edge)).pt(MD).child("Session settling"))
-            .child(self.render_settling_editor(dialog, c, cx))
+            .child(navigation)
+            .child(
+                div()
+                    .id(("settings-section", dialog.section as usize))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .border_t_1()
+                    .border_color(rgb(c.edge))
+                    .pt(MD)
+                    .child(body),
+            )
             .when(dialog.saving, |d| d.child(settings_hint("Saving…", c)))
             .when_some(dialog.feedback.as_ref(), |d, status| {
                 d.child(
-                    div().text_size(CAPTION).text_color(rgb(if status.is_ok() { c.done } else { c.error }))
+                    div()
+                        .text_size(CAPTION)
+                        .text_color(rgb(if status.is_ok() { c.done } else { c.error }))
                         .child(match status {
                             Ok(message) => (*message).into(),
                             Err(message) => SharedString::from(message.clone()),
@@ -340,7 +496,9 @@ impl SessionWindow {
         Some(
             div()
                 .absolute()
-                .inset_0()
+                .top_0()
+                .left_0()
+                .size_full()
                 .occlude()
                 .flex()
                 .items_center()
@@ -367,31 +525,54 @@ impl SessionWindow {
     ) -> Div {
         let enabled = !dialog.saving;
         let draft = match &dialog.settling {
-            SettlingEditor::Loading => return settings_hint("Loading settling rules…", c),
+            SettlingEditor::NotLoaded | SettlingEditor::Loading => {
+                return settings_hint("Loading settling rules…", c);
+            }
             SettlingEditor::Unavailable(error) => {
                 return div()
                     .flex()
                     .items_center()
                     .gap(SM)
-                    .child(div().flex_1().text_size(CAPTION).text_color(rgb(c.error)).child(error.clone()))
-                    .child(setting_button("reload-settling", "Retry", enabled, c).when(enabled, |d| {
-                        d.on_click(cx.listener(|this, _, w, cx| this.load_settling_rules(w, cx)))
-                    }));
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(CAPTION)
+                            .text_color(rgb(c.error))
+                            .child(error.clone()),
+                    )
+                    .child(setting_button("reload-settling", "Retry", enabled, c).when(
+                        enabled,
+                        |d| {
+                            d.on_click(
+                                cx.listener(|this, _, w, cx| this.load_settling_rules(w, cx)),
+                            )
+                        },
+                    ));
             }
             SettlingEditor::Ready(draft) => draft,
         };
-        let toggle_closed = setting_button("settle-closed-pr", on_off(draft.rules.settle_closed_pr), enabled, c)
-            .when(enabled, |d| {
-                d.on_click(cx.listener(|this, _, _, cx| {
-                    this.edit_rules(|r| r.settle_closed_pr = !r.settle_closed_pr, cx)
-                }))
-            });
-        let toggle_merged = setting_button("cleanup-merged-pr", on_off(draft.rules.cleanup_merged_pr), enabled, c)
-            .when(enabled, |d| {
-                d.on_click(cx.listener(|this, _, _, cx| {
-                    this.edit_rules(|r| r.cleanup_merged_pr = !r.cleanup_merged_pr, cx)
-                }))
-            });
+        let toggle_closed = setting_button(
+            "settle-closed-pr",
+            on_off(draft.rules.settle_closed_pr),
+            enabled,
+            c,
+        )
+        .when(enabled, |d| {
+            d.on_click(cx.listener(|this, _, _, cx| {
+                this.edit_rules(|r| r.settle_closed_pr = !r.settle_closed_pr, cx)
+            }))
+        });
+        let toggle_merged = setting_button(
+            "cleanup-merged-pr",
+            on_off(draft.rules.cleanup_merged_pr),
+            enabled,
+            c,
+        )
+        .when(enabled, |d| {
+            d.on_click(cx.listener(|this, _, _, cx| {
+                this.edit_rules(|r| r.cleanup_merged_pr = !r.cleanup_merged_pr, cx)
+            }))
+        });
         div()
             .flex()
             .flex_col()
@@ -422,30 +603,54 @@ impl SessionWindow {
             ))
             .child(
                 div().flex().justify_end().child(
-                    setting_button("save-settling", "Save settling rules", enabled, c)
-                        .when(enabled, |d| {
-                            d.on_click(cx.listener(|this, _, w, cx| this.save_settling_rules(w, cx)))
-                        }),
+                    setting_button("save-settling", "Save settling rules", enabled, c).when(
+                        enabled,
+                        |d| {
+                            d.on_click(
+                                cx.listener(|this, _, w, cx| this.save_settling_rules(w, cx)),
+                            )
+                        },
+                    ),
                 ),
             )
     }
 }
 
-fn settings_hint(text: &'static str, c: Chrome) -> Div {
-    div().text_size(CAPTION).text_color(rgb(c.muted)).child(text)
+pub(super) fn settings_hint(text: &'static str, c: Chrome) -> Div {
+    div()
+        .text_size(CAPTION)
+        .text_color(rgb(c.muted))
+        .child(text)
 }
 
-fn settings_row(label: &'static str, detail: &'static str, control: impl IntoElement, c: Chrome) -> Div {
-    div().flex().items_center().justify_between().gap(MD)
+fn settings_row(
+    label: &'static str,
+    detail: &'static str,
+    control: impl IntoElement,
+    c: Chrome,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(MD)
         .child(div().min_w_0().child(label).child(settings_hint(detail, c)))
         .child(control)
 }
 
-fn setting_button(id: &'static str, label: &'static str, enabled: bool, c: Chrome) -> Stateful<Div> {
+pub(super) fn setting_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    enabled: bool,
+    c: Chrome,
+) -> Stateful<Div> {
     action(id, c)
-        .child(label)
+        .child(label.into())
         .bg(rgb(c.canvas))
-        .when(enabled, |d| d.tab_index(0).focus(move |style| style.bg(rgb(c.selected)).text_color(rgb(c.ink))))
+        .when(enabled, |d| {
+            d.tab_index(0)
+                .focus(move |style| style.bg(rgb(c.selected)).text_color(rgb(c.ink)))
+        })
         .when(!enabled, |d| d.opacity(0.6))
 }
 
@@ -453,17 +658,24 @@ fn on_off(value: bool) -> &'static str {
     if value { "On" } else { "Off" }
 }
 
-fn day_editor(field: &Entity<TextField>, enabled: bool, c: Chrome, cx: &Context<SessionWindow>) -> Div {
+fn day_editor(
+    field: &Entity<TextField>,
+    enabled: bool,
+    c: Chrome,
+    cx: &Context<SessionWindow>,
+) -> Div {
     div().w(px(88.)).flex_none().when_else(
         enabled,
         |d| d.child(field.clone()),
         |d| {
             let value = field.read(cx).value();
-            d.px(SM).text_color(rgb(c.muted)).child(if value.trim().is_empty() {
-                "Off".into()
-            } else {
-                value.clone()
-            })
+            d.px(SM)
+                .text_color(rgb(c.muted))
+                .child(if value.trim().is_empty() {
+                    "Off".into()
+                } else {
+                    value.clone()
+                })
         },
     )
 }
@@ -482,3 +694,6 @@ mod tests {
         assert!(parse_days("1.5", None).is_err());
     }
 }
+
+#[cfg(test)]
+mod interaction;

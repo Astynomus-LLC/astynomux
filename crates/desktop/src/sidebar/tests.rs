@@ -272,3 +272,22 @@ fn undo_uses_the_roster_token_and_its_absolute_deadline_in_either_section() {
     assert_eq!(offer(state, 6_000).map(|undo| undo.token), Some(8));
     assert_eq!(offer(state, 10_999), None);
 }
+
+#[test]
+fn override_click_targets_the_named_session_even_after_a_roster_refresh() {
+    use astynomux_client::SessionView;
+    use settlement::needs_override;
+
+    let mut cut = snapshot(&[21, 11]);
+    let sessions = Arc::make_mut(&mut cut.sessions);
+    // A settled session keeps its preference for later, and a pin is not an opt-out.
+    sessions[0].settlement.pinned = true;
+    sessions[1].settlement.settled_at_ms = Some(20);
+    sessions[1].settlement.auto_settle_disabled = true;
+    let view = SessionView::Ready(Arc::new(cut));
+    assert!(!needs_override(&view, 11, true).unwrap());
+    assert!(needs_override(&view, 11, false).unwrap());
+    assert!(needs_override(&view, 21, true).unwrap());
+    assert!(needs_override(&view, 31, true).is_err());
+    assert!(needs_override(&SessionView::Connecting, 21, true).is_err());
+}

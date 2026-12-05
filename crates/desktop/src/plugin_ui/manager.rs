@@ -7,10 +7,10 @@ use gpui::{
 };
 use serde_json::Value;
 
-use super::{CloneSource, SpaceKind, Target};
+use super::{CloneSource, Manager, SpaceKind, Target};
 use crate::{
     SessionWindow,
-    chrome::{BODY, CAPTION, Chrome, LG, MD, RADIUS, SM, XS},
+    chrome::{BODY, CAPTION, Chrome, MD, RADIUS, SM, XS},
     text_field::{FieldKind, Submit, TextField},
 };
 
@@ -35,6 +35,18 @@ pub(super) fn control(
         .on_click(cx.listener(move |this, _, w, cx| click(this, w, cx)))
 }
 
+fn settings_control(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    c: Chrome,
+    cx: &mut Context<SessionWindow>,
+    click: impl Fn(&mut SessionWindow, &mut Window, &mut Context<SessionWindow>) + 'static,
+) -> Stateful<Div> {
+    control(id, label, c, cx, click)
+        .tab_index(0)
+        .focus(move |s| s.bg(rgb(c.edge)).text_color(rgb(c.focus)))
+}
+
 fn row() -> Div {
     div().flex().flex_wrap().items_center().gap(SM)
 }
@@ -49,44 +61,62 @@ fn heading(text: impl Into<SharedString>, c: Chrome) -> Div {
 #[derive(Clone, Copy)]
 enum Entry {
     Command,
+    Pane,
     Space(SpaceKind),
-    Theme,
 }
 
 impl SessionWindow {
+    pub(crate) fn start_plugin_settings(&mut self, cx: &mut Context<Self>) {
+        let path = cx.new(|cx| TextField::new(FieldKind::PluginPath, Default::default(), cx));
+        cx.subscribe(&path, |this, emitter, _: &Submit, cx| {
+            if this
+                .plugins
+                .manager
+                .as_ref()
+                .is_some_and(|m| m.path == emitter)
+            {
+                this.install_plugin(cx);
+            }
+        })
+        .detach();
+        self.plugins.manager = Some(Manager {
+            path,
+            selected: None,
+            command: None,
+            clone_file: None,
+        });
+    }
+
+    pub(crate) fn end_plugin_settings(&mut self) {
+        self.plugins.manager = None;
+    }
+
+    fn install_plugin(&mut self, cx: &mut Context<Self>) {
+        let Some(manager) = &self.plugins.manager else {
+            return;
+        };
+        let path = manager.path.read(cx).value();
+        if path.is_empty() {
+            self.plugins.diagnostic = Some("Enter a local package path.".into());
+            cx.notify();
+            return;
+        }
+        self.submit_plugin(Action::Install(PathBuf::from(path.as_ref())), cx);
+    }
+
     pub(crate) fn plugin_page(&self, cx: &mut Context<Self>) -> Div {
-        let manager = self.plugins.manager.as_ref().expect("manager is open");
+        let manager = self.plugins.manager.as_ref().expect("Settings is open");
         // Do not let a guest theme obscure the user's grant or revoke controls.
         let c = Chrome::DARK;
         let mut page = div()
-            .flex_1()
-            .min_h_0()
+            .min_w_0()
             .flex()
             .flex_col()
+            .rounded(RADIUS)
+            .p(MD)
             .bg(rgb(c.canvas))
-            .text_color(rgb(c.ink))
-            .child(
-                row()
-                    .px(MD)
-                    .py(SM)
-                    .border_b_1()
-                    .border_color(rgb(c.edge))
-                    .child(heading("Layouts, mods and plugins", c))
-                    .child(div().flex_1())
-                    .child(control(
-                        "close-plugin-manager",
-                        "Done",
-                        c,
-                        cx,
-                        |this, w, cx| this.toggle_plugins(w, cx),
-                    )),
-            );
-        let mut body = div()
-            .id("plugin-manager-content")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p(LG);
+            .text_color(rgb(c.ink));
+        let mut body = div().min_w_0();
         if let Some((target, field)) = &manager.command {
             let p = target
                 .instance(&self.plugins.snapshot)
@@ -101,20 +131,26 @@ impl SessionWindow {
                 .child(
                     row()
                         .mt(SM)
-                        .child(control(
+                        .child(settings_control(
                             "invoke-plugin-command",
                             "Run command",
                             c,
                             cx,
                             Self::run_plugin_command,
                         ))
-                        .child(control("cancel-command", "Cancel", c, cx, |this, w, cx| {
-                            if let Some(m) = &mut this.plugins.manager {
-                                m.command = None;
-                            }
-                            this.focus.focus(w);
-                            cx.notify();
-                        })),
+                        .child(settings_control(
+                            "cancel-command",
+                            "Cancel",
+                            c,
+                            cx,
+                            |this, w, cx| {
+                                if let Some(m) = &mut this.plugins.manager {
+                                    m.command = None;
+                                }
+                                this.focus_settings(w);
+                                cx.notify();
+                            },
+                        )),
                 );
         } else if let Some((source, field)) = &manager.clone_file {
             let (dir, slug, ext) = match source {
@@ -127,28 +163,19 @@ impl SessionWindow {
                 )))
                 .child(field.clone())
                 .child(row().mt(SM)
-                    .child(control("save-file-clone", "Create copy", c, cx, Self::save_clone))
-                    .child(control("cancel-file-clone", "Cancel", c, cx, |this, w, cx| {
+                    .child(settings_control("save-file-clone", "Create copy", c, cx, Self::save_clone))
+                    .child(settings_control("cancel-file-clone", "Cancel", c, cx, |this, w, cx| {
                         if let Some(m) = &mut this.plugins.manager { m.clone_file = None; }
-                        this.focus.focus(w);
+                        this.focus_settings(w);
                         cx.notify();
                     })));
         } else {
-            body = body.child(self.layout_picker(c, cx));
             body = body.child(heading("Install a local plugin", c))
                 .child(div().text_color(rgb(c.muted)).mb(SM).child("Enter the path to a package folder or standalone .js file. Installation does not enable it."))
                 .child(manager.path.clone())
                 .child(row().mt(SM).mb(MD)
-                    .child(control("install-package", "Install", c, cx, |this, _, cx| {
-                        let Some(m) = &this.plugins.manager else { return };
-                        let path = m.path.read(cx).value();
-                        if path.is_empty() { this.plugins.diagnostic = Some("Enter a local package path.".into()); cx.notify(); return; }
-                        this.submit_plugin(Action::Install(PathBuf::from(path.as_ref())), cx);
-                    }))
-                    .child(control("discover-packages", "Discover", c, cx, |this, _, cx| { this.submit_plugin(Action::Discover, cx); }))
-                    .when(self.plugins.theme.is_some(), |r| r.child(control("reset-theme", "Use default frame", c, cx, |this, _, cx| {
-                        this.plugins.theme = None; cx.notify();
-                    }))));
+                    .child(settings_control("install-package", "Install", c, cx, |this, _, cx| this.install_plugin(cx)))
+                    .child(settings_control("discover-packages", "Discover", c, cx, |this, _, cx| { this.submit_plugin(Action::Discover, cx); })));
             if self.plugins.snapshot.plugins.is_empty() {
                 body = body.child(
                     div()
@@ -188,7 +215,7 @@ impl SessionWindow {
                                     .child(format!("{id} · {state}")),
                             )
                             .when(!selected, |r| {
-                                r.child(control(
+                                r.child(settings_control(
                                     "manage-package",
                                     "Manage",
                                     c,
@@ -207,9 +234,9 @@ impl SessionWindow {
                 }
                 body = body.child(card);
             }
+            body = body.child(self.layout_picker(c, cx));
         }
-        // Put diagnostics above the scrolling package list even if a plugin authored a
-        // long list of commands. The manager is also available with no running daemon.
+        // Show host diagnostics before package-authored content, including offline.
         let snapshot = &self.plugins.snapshot;
         if self.plugins.diagnostic.is_some()
             || snapshot.feedback.is_some()
@@ -250,7 +277,7 @@ impl SessionWindow {
 
     fn layout_picker(&self, c: Chrome, cx: &mut Context<Self>) -> Div {
         let window = &self.plugins.snapshot.window;
-        let mut list = div().mb(MD).flex().flex_col().gap(XS)
+        let mut list = div().mt(MD).flex().flex_col().gap(XS)
             .child(heading(format!("Window layout · {}", window.active), c))
             .child(div().text_color(rgb(c.muted)).child(format!(
                 "Edit layouts/ and mods/ in {}. Save to reload. Clone shipped files before editing.",
@@ -283,7 +310,7 @@ impl SessionWindow {
                 );
             } else if !active {
                 let name = slug.clone();
-                choice = choice.child(control(
+                choice = choice.child(settings_control(
                     ("select-window-layout", i),
                     "Use",
                     c,
@@ -293,7 +320,7 @@ impl SessionWindow {
                     },
                 ));
             }
-            list = list.child(choice.child(control(
+            list = list.child(choice.child(settings_control(
                 ("clone-window-layout", i),
                 "Clone…",
                 c,
@@ -354,14 +381,14 @@ impl SessionWindow {
         };
         if self.submit_plugin(action, cx) {
             self.plugins.manager.as_mut().unwrap().clone_file = None;
-            self.focus.focus(w);
+            self.focus_settings(w);
         }
     }
 
     fn package_controls(&self, id: &str, p: &PluginInfo, c: Chrome, cx: &mut Context<Self>) -> Div {
         let key = id.to_owned();
         let enabled = p.enabled;
-        let mut lifecycle = row().child(control(
+        let mut lifecycle = row().child(settings_control(
             "change-enabled",
             if enabled { "Disable" } else { "Enable" },
             c,
@@ -379,7 +406,7 @@ impl SessionWindow {
         ));
         if enabled {
             let key = id.to_owned();
-            lifecycle = lifecycle.child(control(
+            lifecycle = lifecycle.child(settings_control(
                 "reload-plugin",
                 "Reload",
                 c,
@@ -391,7 +418,7 @@ impl SessionWindow {
         }
         if let Some(slug) = id.strip_prefix("mod:") {
             let slug = slug.to_owned();
-            lifecycle = lifecycle.child(control(
+            lifecycle = lifecycle.child(settings_control(
                 "clone-mod",
                 "Clone mod…",
                 c,
@@ -402,13 +429,19 @@ impl SessionWindow {
             ));
         }
         let mut out = div().mt(SM).flex().flex_col().gap(SM).child(lifecycle);
-        if !p.permissions.is_empty() {
+        if p.permissions.is_empty() {
+            out = out.child(
+                div()
+                    .text_color(rgb(c.muted))
+                    .child("Declared permissions: none"),
+            );
+        } else {
             let mut permissions = row().child("Declared permissions:");
             for &permission in &p.permissions {
                 let key = id.to_owned();
                 let generation = p.generation;
                 let allow = !p.grants.contains(&permission);
-                permissions = permissions.child(control(
+                permissions = permissions.child(settings_control(
                     permission.as_str(),
                     format!(
                         "{} {}",
@@ -433,18 +466,9 @@ impl SessionWindow {
         let mut entry = |kind: Entry, local: &str, title: &str, label: &str, group: Div| {
             i += 1;
             let target = Target::new(id, p.generation, local);
-            let selected = matches!(kind, Entry::Theme)
-                && self
-                    .plugins
-                    .theme
-                    .as_ref()
-                    .is_some_and(|(t, _)| t == &target);
-            group.child(control(
+            group.child(settings_control(
                 ("plugin-item", i),
-                format!(
-                    "{label}: {title}{}",
-                    if selected { " (active)" } else { "" }
-                ),
+                format!("{label}: {title}"),
                 c,
                 cx,
                 move |this, w, cx| {
@@ -465,7 +489,7 @@ impl SessionWindow {
             );
         }
         for (k, s) in &ui.panes {
-            entries = entry(Entry::Space(SpaceKind::Pane), k, &s.title, "Pane", entries);
+            entries = entry(Entry::Pane, k, &s.title, "Pane", entries);
         }
         for (k, s) in &ui.layouts {
             entries = entry(
@@ -476,9 +500,6 @@ impl SessionWindow {
                 entries,
             );
         }
-        for (k, s) in &ui.themes {
-            entries = entry(Entry::Theme, k, &s.title, "Theme", entries);
-        }
         out = out.child(entries);
         for (chord, command) in &ui.keys {
             out = out.child(
@@ -486,7 +507,7 @@ impl SessionWindow {
                     .text_size(CAPTION)
                     .text_color(rgb(c.muted))
                     .child(format!(
-                        "{chord} → {} (outside manager)",
+                        "{chord} → {} (outside Settings)",
                         ui.commands[command]
                     )),
             );
@@ -503,9 +524,9 @@ impl SessionWindow {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.plugins.manager_open() {
+        let Some(manager) = &self.plugins.manager else {
             return;
-        }
+        };
         let action = Action::Grant {
             id: id.to_owned(),
             generation,
@@ -518,10 +539,10 @@ impl SessionWindow {
         }
         let detail = match permission {
             Permission::Network => {
-                "Allows this plugin to make network requests. If exec is also granted, it can run native programs with access to your account and network."
+                "Allow network requests.\nWith exec, this also allows arbitrary\nnative programs to run as your user\nwith network access."
             }
             Permission::Exec => {
-                "Allows audited offline commands. If network is also granted, this plugin can run arbitrary native programs with access to your account and network."
+                "Allow audited offline commands.\nWith network, this also allows arbitrary\nnative programs to run as your user\nwith network access."
             }
         };
         let choice = w.prompt(
@@ -531,10 +552,16 @@ impl SessionWindow {
             &["Cancel", "Grant"],
             cx,
         );
+        let session = manager.path.entity_id();
         cx.spawn_in(w, async move |this, cx| {
             if choice.await == Ok(1) {
                 let _ = this.update(cx, |this, cx| {
-                    if this.plugins.manager_open() {
+                    if this
+                        .plugins
+                        .manager
+                        .as_ref()
+                        .is_some_and(|m| m.path.entity_id() == session)
+                    {
                         this.submit_plugin(action, cx);
                     }
                 });
@@ -550,18 +577,13 @@ impl SessionWindow {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(p) = target.instance(&self.plugins.snapshot) else {
+        if target.instance(&self.plugins.snapshot).is_none() {
             return;
-        };
+        }
         let Some(manager) = &mut self.plugins.manager else {
             return;
         };
         match kind {
-            Entry::Theme => {
-                self.plugins.theme =
-                    Some((target.clone(), Chrome::themed(&p.ui.themes[&target.local])));
-                cx.notify();
-            }
             Entry::Command => {
                 let field =
                     cx.new(|cx| TextField::new(FieldKind::PluginArgs, Default::default(), cx));
@@ -581,9 +603,13 @@ impl SessionWindow {
                 manager.command = Some((target.clone(), field));
                 cx.notify();
             }
+            Entry::Pane => {
+                self.close_settings(w, cx);
+                self.open_plugin_tab(format!("{}.{}", target.plugin, target.local).into(), w, cx);
+            }
             Entry::Space(kind) => {
                 self.plugins.space = Some((target.clone(), kind));
-                self.plugins.manager = None;
+                self.close_settings(w, cx);
                 self.plugin_workspace_changed(w, cx);
             }
         }
@@ -598,28 +624,50 @@ impl SessionWindow {
         else {
             return;
         };
-        let text = field.read(cx).value().trim();
-        if text.len() > 64 * 1024 {
-            field.update(cx, |f, cx| f.reject("Argument exceeds 64 KiB".into(), cx));
-            return;
-        }
-        let args = if text.is_empty() {
-            Value::Null
-        } else {
-            match serde_json::from_str(text) {
-                Ok(args) => args,
-                Err(err) => {
-                    field.update(cx, |f, cx| {
-                        f.reject(format!("Invalid JSON: {err}").into(), cx)
-                    });
-                    return;
-                }
+        let args = match command_args(field.read(cx).value()) {
+            Ok(args) => args,
+            Err(error) => {
+                field.update(cx, |f, cx| f.reject(error.into(), cx));
+                return;
             }
         };
         if self.submit_plugin(t.invoke(args), cx) {
             // Do not carry JSON (including enrollment tokens) into another command.
             self.plugins.manager.as_mut().unwrap().command = None;
-            self.focus.focus(w);
+            self.focus_settings(w);
         }
+    }
+}
+
+fn command_args(text: &str) -> Result<Value, String> {
+    let text = text.trim();
+    if text.len() > 64 * 1024 {
+        return Err("Argument exceeds 64 KiB".into());
+    }
+    if text.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_str(text).map_err(|e| format!("Invalid JSON: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_editor_accepts_optional_json_and_rejects_invalid_or_excessive_input() {
+        assert_eq!(command_args(" \n "), Ok(Value::Null));
+        let text = r#"{"note":"a quoted argument","count":2}"#;
+        assert_eq!(
+            command_args(text),
+            Ok(serde_json::json!({"note":"a quoted argument","count":2}))
+        );
+        assert!(command_args("not JSON").is_err());
+        let mut at_limit = format!("\"{}\"", "x".repeat(64 * 1024 - 2));
+        assert!(
+            matches!(command_args(&at_limit), Ok(Value::String(s)) if s.len() == 64 * 1024 - 2)
+        );
+        at_limit.insert(1, 'x');
+        assert!(command_args(&at_limit).is_err());
     }
 }

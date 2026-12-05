@@ -268,6 +268,96 @@ fn exact_cut_replaces_stale_events_and_is_delivered_to_late_listeners() -> Resul
 }
 
 #[test]
+fn roster_hooks_receive_exact_replacements_and_do_not_subscribe_to_classification() -> Result<()> {
+    let mut case = Case::new()?;
+    case.install(
+        "inventory",
+        r#"
+        let rows = [], calls = 0;
+        api.events.subscribeRoster(r => { rows = r; calls++; });
+        api.commands.register("seen", "Seen", () => ({rows, calls}));
+    "#,
+        &[],
+    )?;
+    case.host.apply(Action::Enable("inventory".into()))?;
+    assert!(!case.host.has_hooks());
+    case.host
+        .notify(Frame::Snapshot(vec![observed(7, 8, AgentState::Done)]));
+    let mut pane = RunningPane {
+        session: u64::MAX,
+        pane: 9007199254740993,
+        name: "survey".into(),
+        agent: true,
+        model: None,
+    };
+    let mut row = json!({"session":u64::MAX.to_string(),"pane":"9007199254740993","name":"survey","agent":true,"model":null});
+    case.host.notify_roster(vec![pane.clone()]);
+    case.host.notify_roster(vec![pane.clone()]);
+    assert_eq!(
+        case.call("inventory", "seen", Value::Null)?,
+        json!({"rows":[row],"calls":1})
+    );
+    pane.model = Some("atlas/v2".into());
+    row["model"] = json!("atlas/v2");
+    case.host.notify_roster(vec![pane]);
+    assert_eq!(
+        case.call("inventory", "seen", Value::Null)?,
+        json!({"rows":[row],"calls":2})
+    );
+    case.host.apply(Action::Reload("inventory".into()))?;
+    assert_eq!(
+        case.call("inventory", "seen", Value::Null)?,
+        json!({"rows":[row],"calls":1})
+    );
+    case.host.notify_roster(vec![]);
+    assert_eq!(
+        case.call("inventory", "seen", Value::Null)?,
+        json!({"rows":[],"calls":2})
+    );
+    case.host.apply(Action::Disable("inventory".into()))?;
+    assert!(!case.host.has_roster_hooks());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn releasing_last_roster_hook_cancels_the_in_flight_control_socket() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader as AsyncReader};
+    // A pending list is a deterministic barrier: no need to sleep through a poll.
+    let dir = tempfile::Builder::new()
+        .prefix("ax-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")?;
+    let path = dir.path().join("s");
+    let daemon = tokio::net::UnixListener::bind(&path)?;
+    let script = dir.path().join("inventory.js");
+    fs::write(&script, "api.events.subscribeRoster(() => {});")?;
+    let (plugins, _snapshots) = DesktopPlugins::start(
+        dir.path().join("settings"),
+        tokio::runtime::Handle::current(),
+    );
+    plugins.connect(astynomux_client::DaemonClient::new(path));
+    plugins.send(Action::Install(script))?;
+    plugins.send(Action::Enable("inventory".into()))?;
+    let mut socket = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut socket = AsyncReader::new(daemon.accept().await?.0);
+        let mut request = String::new();
+        socket.read_line(&mut request).await?;
+        assert_eq!(serde_json::from_str::<Value>(&request)?["type"], "list");
+        Ok::<_, anyhow::Error>(socket)
+    })
+    .await??;
+    plugins.send(Action::Disable("inventory".into()))?;
+    // Shorter than the control timeout: the connection was actively released.
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), socket.read(&mut [0])).await??,
+        0
+    );
+    Ok(())
+}
+
+#[test]
 fn broken_or_conflicting_contributions_cannot_dispatch_foreign_commands() -> Result<()> {
     let mut case = Case::new()?;
     case.install(
@@ -705,5 +795,72 @@ fn scoped_file_events_preserve_other_inventory_and_diagnostics() -> Result<()> {
             .any(|p| p.contains("Mod discovery"))
     );
     assert_eq!(case.host.entry("mod:watch")?.generation, generation);
+    Ok(())
+}
+
+#[test]
+fn board_pages_running_classified_agents_and_reconciles_on_shrink() -> Result<()> {
+    let mut case = Case::new()?;
+    let owner = "agent-status";
+    case.host.apply(Action::Install(
+        case.config.join("examples/agent-status.js"),
+    ))?;
+    case.host.apply(Action::Enable(owner.into()))?;
+    // All rows deliberately share one session. Indexing by session alone
+    // would lose the final pane; indexing by JS Number would alias these IDs.
+    let base = 1u64 << 54;
+    let roster: Vec<_> = (0..62)
+        .map(|i| astynomux_client::RunningPane {
+            session: 1,
+            pane: base + i,
+            name: "crew".into(),
+            model: Some(format!("Model {i}")),
+            agent: false,
+        })
+        .collect();
+    case.host.notify_roster(roster.clone());
+    case.host.notify(Frame::Snapshot(
+        (0..61)
+            .map(|i| observed(1, base + i, AgentState::Working))
+            .collect(),
+    ));
+    let models = |host: &Host| -> Vec<String> {
+        let cut = host.snapshot();
+        let View::List { children } = &cut.plugins[owner].ui.panes["board"].view else {
+            panic!("board should fit the tree budget");
+        };
+        children
+            .iter()
+            .filter_map(|row| match row {
+                View::Row { children } => match children.as_slice() {
+                    [
+                        View::Text { .. },
+                        View::StatusChip { .. },
+                        View::Text { text },
+                    ] => Some(text.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(
+        models(&case.host),
+        (0..60).map(|i| format!("Model {i}")).collect::<Vec<_>>()
+    );
+    case.call(owner, "next", Value::Null)?;
+    assert_eq!(models(&case.host), ["Model 60"]);
+    case.host.notify_roster(roster[..1].to_vec());
+    assert_eq!(models(&case.host), ["Model 0"]);
+    case.host.notify(Frame::Disconnected("offline".into()));
+    assert!(
+        matches!(&case.host.snapshot().plugins[owner].ui.panes["board"].view,
+        View::Text {text} if text.contains("Waiting for daemon"))
+    );
+    case.host.notify(Frame::Snapshot(vec![]));
+    assert!(
+        matches!(&case.host.snapshot().plugins[owner].ui.panes["board"].view,
+        View::Text {text} if text.contains("No running agents"))
+    );
     Ok(())
 }
