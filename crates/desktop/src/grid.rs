@@ -81,6 +81,10 @@ enum Command {
     Inspect,
     Split(Target, Axis, bool),
     Close(u64),
+    CloseForeground {
+        pane: u64,
+        launch: u64,
+    },
     Resize(u64, Size),
     Fit {
         viewport: gpui::Size<Pixels>,
@@ -136,6 +140,12 @@ async fn follow(
                     }),
             ),
             Command::Close(pane) => Some(client.close_pane(session, pane).await.map(|()| None)),
+            Command::CloseForeground { pane, launch } => Some(
+                client
+                    .close_foreground(session, pane, launch)
+                    .await
+                    .map(|()| None),
+            ),
             Command::Resize(pane, size) => Some(
                 client
                     .resize(session, pane, size.cols(), size.rows())
@@ -364,7 +374,7 @@ impl SessionGrid {
                 });
             }
         }
-        if self.sheet.as_ref().is_some_and(Sheet::stdio) {
+        if self.sheet.is_some() {
             // Disable immediately. Enable only from a new, successful inspect.
             if self.sync_panes(false, cx) {
                 self.focus_selected(false, window, cx);
@@ -380,17 +390,24 @@ impl SessionGrid {
     /// stdio primary, including when the native presentation is disabled.
     fn sync_panes(&mut self, allow_conversation: bool, cx: &mut Context<Self>) -> bool {
         let sheet = self.sheet.as_ref().unwrap();
-        let surface =
-            |tile: &Tile| Surface::for_pane(tile.mode, tile.running, self.appearance.native_ui);
-        self.panes
-            .retain(|id, p| sheet.tile(*id).is_some_and(|t| p.matches(surface(t))) && !p.ended(cx));
+        let surface = |tile: &Tile| {
+            Surface::for_pane(
+                tile.mode,
+                tile.launch,
+                tile.running,
+                self.appearance.native_ui,
+            )
+        };
+        self.panes.retain(|id, p| {
+            sheet.tile(*id).is_some_and(|t| p.surface(cx) == surface(t)) && !p.ended(cx)
+        });
         let refocus = self
             .focus
             .selected
             .is_some_and(|id| !self.panes.contains_key(&id));
         for tile in &sheet.tiles {
             let kind = surface(tile);
-            if kind != Surface::Conversation || allow_conversation {
+            if !matches!(kind, Surface::Conversation(_)) || allow_conversation {
                 self.panes.entry(tile.id).or_insert_with(|| {
                     Mounted::new(
                         kind,
@@ -481,14 +498,34 @@ impl SessionGrid {
                 pane,
                 revision: self.focus.revision,
             };
-            self.send(Command::Split(target, axis, self.appearance.native_ui), cx);
+            self.send(Command::Split(target, axis, self.appearance.shell_tsp), cx);
         }
     }
 
     pub fn close_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pane) = self.focus.selected else {
+        let Some(tile) = self
+            .focus
+            .selected
+            .and_then(|id| self.sheet.as_ref()?.tile(id))
+        else {
             return;
         };
+        self.close(tile.id, tile.launch, window, cx);
+    }
+
+    fn close(
+        &mut self,
+        pane: u64,
+        launch: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(launch) = launch {
+            // A stale foreground close must only fail; it is never a request to
+            // close its waiting shell or the next agent launched in this tile.
+            self.send(Command::CloseForeground { pane, launch }, cx);
+            return;
+        }
         let last = self
             .sheet
             .as_ref()
@@ -611,6 +648,13 @@ impl SessionGrid {
                         }
                     }),
             )
+            .when_some(tile.launch.filter(|_| selected), |row, launch| {
+                row.child(button("Return to shell", c).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.send(Command::CloseForeground { pane: id, launch }, cx);
+                    },
+                )))
+            })
             .when(selected, |row| {
                 row.child(
                     button("Pane…", c)
@@ -642,6 +686,7 @@ impl SessionGrid {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let id = tile.id;
+        let launch = tile.launch;
         let mut menu = div()
             .id("pane-controls")
             .occlude()
@@ -720,10 +765,15 @@ impl SessionGrid {
                 },
             )));
         }
+        let close_label = if launch.is_some() {
+            "Return to shell"
+        } else {
+            "Close pane…"
+        };
         menu.child(
-            button("Close pane…", c).on_click(cx.listener(|this, _, window, cx| {
+            button(close_label, c).on_click(cx.listener(move |this, _, window, cx| {
                 this.controls = None;
-                this.close_pane(window, cx);
+                this.close(id, launch, window, cx);
                 cx.notify();
             })),
         )

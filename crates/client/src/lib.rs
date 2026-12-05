@@ -15,10 +15,12 @@ mod tree_stream;
 pub use astynomux_core::{
     Axis, Layout, PaneId, Rect, Size,
     agent::{AgentEvent, AgentState, Confidence},
+    config::SettlingRules,
     conversation,
     protocol::{
-        GRAPHIC_CELL_HEIGHT, GRAPHIC_CELL_WIDTH, GraphicImage, Input, Key, MAX_IMAGE_DIMENSION,
-        Marks, Paint, PaneMode, Placement, Row, Run, SessionDetails, SessionInfo, Style,
+        ForegroundInfo, GRAPHIC_CELL_HEIGHT, GRAPHIC_CELL_WIDTH, GraphicImage, Input, Key,
+        MAX_IMAGE_DIMENSION, Marks, Paint, PaneMode, Placement, PullRequestLink, Row, Run,
+        SessionDetails, SessionInfo, Settlement, SettlementUndo, Style,
     },
     surface,
 };

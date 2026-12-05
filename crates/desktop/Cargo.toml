@@ -7,6 +7,7 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 astynomux-client = { path = "../client" }
+astynomux-core = { path = "../core" }
 astynomux-plugins = { path = "../plugins" }
 base64 = "0.22"
 gpui = { version = "=0.2.2", features = ["runtime_shaders"] }

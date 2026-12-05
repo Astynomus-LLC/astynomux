@@ -13,6 +13,7 @@ pub(super) enum Command {
     Answer { key: u64, option: String },
     Stop(u64),
     Model(String),
+    Close(u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -21,26 +22,46 @@ enum Action {
     Answer(u64),
     Stop(u64),
     Model,
+    Close,
 }
 
 impl Command {
+    fn draft(launch: Option<u64>, edit: u64, text: &str) -> Self {
+        if let Some(id) = launch.filter(|_| matches!(text.trim(), "/quit" | "/exit")) {
+            Self::Close(id)
+        } else {
+            Self::Prompt {
+                edit,
+                text: text.to_owned(),
+            }
+        }
+    }
+
     fn action(&self) -> Action {
         match self {
             Self::Prompt { edit, .. } => Action::Prompt(*edit),
             Self::Answer { key, .. } => Action::Answer(*key),
             Self::Stop(turn) => Action::Stop(*turn),
             Self::Model(_) => Action::Model,
+            Self::Close(_) => Action::Close,
         }
     }
 
-    async fn run(self, client: DaemonClient, session: u64, pane: u64) -> anyhow::Result<()> {
+    async fn run(
+        self,
+        client: DaemonClient,
+        session: u64,
+        pane: u64,
+        launch: Option<u64>,
+    ) -> anyhow::Result<()> {
         match self {
-            Self::Prompt { text, .. } => client.prompt(session, pane, text).await,
+            Self::Prompt { text, .. } => client.prompt(session, pane, launch, text).await,
             Self::Answer { key, option } => {
                 client.answer_permission(session, pane, key, option).await
             }
             Self::Stop(turn) => client.cancel_turn(session, pane, turn).await,
-            Self::Model(id) => client.set_model(session, pane, id).await,
+            Self::Model(id) => client.set_model(session, pane, launch, id).await,
+            Self::Close(launch) => client.close_foreground(session, pane, launch).await,
         }
     }
 }
@@ -75,6 +96,7 @@ impl Pending {
                 Action::Stop(turn_id) => now.turn == (TurnState::Running { turn_id }),
                 // Even a turn completed between paints delivers fresh control Arcs.
                 Action::Model | Action::Prompt(_) => Arc::ptr_eq(now, &f.before),
+                Action::Close => true, // The stream ending releases this mount.
             }
         });
     }
@@ -104,6 +126,7 @@ impl Pending {
             (Action::Model, false) => "Requesting model change…",
             (Action::Prompt(_), false) => "Sending message…",
             (Action::Stop(_), false) => "Requesting stop…",
+            (Action::Close, false) => "Returning to shell…",
         })
     }
 }
@@ -146,13 +169,10 @@ impl ConversationPane {
             return;
         };
         let field = self.editor.read(cx);
-        if self.picker || !self.between_turns() || !field.sendable() {
+        if self.picker || self.scene.selected.is_some() || !field.sendable() {
             return;
         }
-        let op = Command::Prompt {
-            edit: field.edit_id(),
-            text: field.value().to_string(),
-        };
+        let op = Command::draft(self.launch, field.edit_id(), field.value());
         self.dispatch(generation, op, cx);
     }
 
@@ -165,6 +185,11 @@ impl ConversationPane {
         }
         let allowed = match &op {
             Command::Prompt { .. } => !self.picker && self.between_turns(),
+            Command::Close(id) => {
+                self.launch == Some(*id)
+                    && self.controls.is_some()
+                    && !self.pending.0.iter().any(|f| f.action == Action::Close)
+            }
             Command::Answer { key, option } => {
                 self.pending.can_answer(self.turn(), *key)
                     && self.scene.selected.is_some_and(|i| {
@@ -202,9 +227,9 @@ impl ConversationPane {
         });
         self.error = None;
         self.picker = false;
-        let request = self
-            .io
-            .spawn(op.run(self.client.clone(), self.session, self.pane));
+        let request =
+            self.io
+                .spawn(op.run(self.client.clone(), self.session, self.pane, self.launch));
         cx.spawn(async move |this, cx| {
             let result = request.await.map_err(anyhow::Error::from).and_then(|reply| reply);
             let _ = this.update(cx, |pane, cx| {
@@ -219,7 +244,7 @@ impl ConversationPane {
                     }
                     Err(e) => {
                         pane.pending.0.remove(i);
-                        let name = match action { Action::Prompt(_) => "Message", Action::Answer(_) => "Permission answer", Action::Stop(_) => "Stop", Action::Model => "Model change" };
+                        let name = match action { Action::Prompt(_) => "Message", Action::Answer(_) => "Permission answer", Action::Stop(_) => "Stop", Action::Model => "Model change", Action::Close => "Return to shell" };
                         pane.error = Some(format!("{name} not confirmed: {e:#}. Check the conversation before retrying.").into());
                     }
                 }
@@ -236,10 +261,27 @@ mod tests {
     use astynomux_client::conversation::ModelChoice;
 
     #[test]
+    fn quit_only_closes_the_named_foreground_not_a_dedicated_conversation() {
+        for command in ["/exit", " /quit\n"] {
+            assert!(matches!(
+                Command::draft(Some(19), 3, command),
+                Command::Close(19)
+            ));
+            assert!(
+                matches!(Command::draft(None, 3, command), Command::Prompt { text, .. } if text == command)
+            );
+        }
+        assert!(matches!(
+            Command::draft(Some(19), 3, "/exit the loop"),
+            Command::Prompt { .. }
+        ));
+    }
+
+    #[test]
     fn no_commands_during_cancellation_even_if_the_request_is_still_visible() {
         let before = Arc::new(ConversationControls {
             turn: TurnState::Running { turn_id: 11 },
-            model: None,
+            ..Default::default()
         });
         let mut pending = Pending::default();
         assert!(pending.can_answer(Some(before.turn), 3));
@@ -251,13 +293,13 @@ mod tests {
         });
         assert!(!pending.can_answer(Some(before.turn), 3));
         let mut scene = Presentation::new();
-        scene.sync(1, 1, &[], None);
+        scene.sync(1, 1, &[], None, None);
         pending.0[0].accepted = true;
         pending.reconcile(&scene, Some(&before));
         assert!(pending.stopping());
         let cancelling = Arc::new(ConversationControls {
             turn: TurnState::Cancelling { turn_id: 11 },
-            model: None,
+            ..Default::default()
         });
         pending.reconcile(&scene, Some(&cancelling));
         assert!(!pending.stopping());
@@ -281,10 +323,10 @@ mod tests {
     #[test]
     fn fast_turn_cannot_duplicate_a_send_before_the_control_stream_catches_up() {
         let mut scene = Presentation::new();
-        scene.sync(1, 1, &[], None);
+        scene.sync(1, 1, &[], None, None);
         let initial = Arc::new(ConversationControls {
             turn: TurnState::Ready,
-            model: None,
+            ..Default::default()
         });
         let mut pending = Pending(vec![Flight {
             action: Action::Prompt(1),
@@ -296,7 +338,7 @@ mod tests {
         assert!(!pending.between_turns(Some(TurnState::Ready), false));
         let finished = Arc::new(ConversationControls {
             turn: TurnState::Ready,
-            model: None,
+            ..Default::default()
         });
         pending.reconcile(&scene, Some(&finished));
         assert!(pending.between_turns(Some(TurnState::Ready), false));

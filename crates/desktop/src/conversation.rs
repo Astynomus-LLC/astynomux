@@ -32,6 +32,7 @@ use presentation::Presentation;
 pub(super) struct ConversationPane {
     session: u64,
     pane: u64,
+    pub(super) launch: Option<u64>,
     client: DaemonClient,
     io: Handle,
     editor: Entity<TextField>,
@@ -52,6 +53,7 @@ impl ConversationPane {
     pub(super) fn new(
         session: u64,
         pane: u64,
+        launch: Option<u64>,
         client: DaemonClient,
         io: Handle,
         cx: &mut Context<Self>,
@@ -89,6 +91,7 @@ impl ConversationPane {
         Self {
             session,
             pane,
+            launch,
             client,
             io,
             editor,
@@ -133,6 +136,9 @@ impl ConversationPane {
                         cut.revision,
                         cut.items(),
                         cut.last_changed_index(),
+                        cut.controls
+                            .as_ref()
+                            .and_then(|c| c.permission_keys.as_deref()),
                     );
                     let previous = self.controls.as_ref().and_then(|c| c.model.as_ref());
                     let next = cut.controls.as_ref().and_then(|c| c.model.as_ref());

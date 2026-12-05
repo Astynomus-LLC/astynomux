@@ -47,7 +47,7 @@ fn display(native_ui: bool, view: Option<&TreeView>) -> Display<'_> {
             if native_ui {
                 return Display::Native(cut);
             }
-            "Native UI off · Start the CLI in a new terminal for row output."
+            "Native UI off · Turn it on in Settings to resume the native surface."
         }
         // Revision zero with no tree is an ordinary terminal, not a failure.
         Some(TreeView::Ready(cut)) if native_ui && (cut.handed_back() || cut.tree.is_some()) => {
@@ -71,6 +71,7 @@ async fn next_cut<T>(stream: &mut Option<watch::Receiver<T>>) {
 }
 
 pub(super) struct TerminalPane {
+    pub(super) launch: Option<u64>,
     focus: FocusHandle,
     view: watch::Receiver<PaneView>,
     trees: Option<watch::Receiver<TreeView>>,
@@ -99,6 +100,7 @@ impl TerminalPane {
         cx: &mut Context<Self>,
     ) -> Self {
         let pane = tile.id;
+        let launch = tile.launch;
         let (publish, view) = watch::channel(PaneView::Connecting);
         let observer = client.clone();
         io.spawn(async move {
@@ -132,7 +134,10 @@ impl TerminalPane {
                         continue;
                     }
                     _ if paused => continue,
-                    Write::Input(input) => client.input(session, pane, input).await,
+                    Write::Input(input) => match launch {
+                        Some(id) => client.foreground_input(session, pane, id, input).await,
+                        None => client.input(session, pane, input).await,
+                    },
                     Write::Tree {
                         tree_id,
                         node,
@@ -172,6 +177,7 @@ impl TerminalPane {
             }
         });
         Self {
+            launch,
             focus: cx.focus_handle(),
             view,
             trees,

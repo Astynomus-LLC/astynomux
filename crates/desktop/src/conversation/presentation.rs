@@ -37,6 +37,7 @@ pub(super) struct Presentation {
     pub list: ListState,
     cut: Option<(u64, u64)>,
     tools: HashMap<String, usize>,
+    unanswered: HashMap<u64, usize>,
     pub requests: BTreeSet<usize>,
     pub selected: Option<usize>,
 }
@@ -59,6 +60,7 @@ impl Presentation {
             list: ListState::new(0, ListAlignment::Bottom, XL),
             cut: None,
             tools: HashMap::new(),
+            unanswered: HashMap::new(),
             requests: BTreeSet::new(),
             selected: None,
         }
@@ -68,6 +70,7 @@ impl Presentation {
         if self.cut.take().is_some() {
             self.rows.clear();
             self.tools.clear();
+            self.unanswered.clear();
             self.requests.clear();
             self.selected = None;
             self.list.reset(0);
@@ -80,9 +83,13 @@ impl Presentation {
         revision: u64,
         items: &[Arc<ConversationItem>],
         changed: Option<usize>,
+        permission_keys: Option<&[u64]>,
     ) {
         let previous = self.cut;
         if previous == Some((generation, revision)) {
+            if permission_keys.is_some() {
+                self.sync_permissions(permission_keys);
+            }
             return;
         }
         let fresh = previous.is_none_or(|(g, _)| g != generation);
@@ -106,25 +113,27 @@ impl Presentation {
             }
         }
         for (i, item) in items.iter().enumerate().skip(old_len) {
-            self.register(i, item, true);
+            self.register(i, item);
             self.rows.push(Row::new(item));
         }
         if items.len() > old_len {
             self.list.splice(old_len..old_len, items.len() - old_len);
         }
         self.cut = Some((generation, revision));
+        self.sync_permissions(permission_keys);
     }
 
-    fn register(&mut self, i: usize, item: &ConversationItem, is_new_request: bool) {
+    fn register(&mut self, i: usize, item: &ConversationItem) {
         match item {
             ConversationItem::Tool { call, .. } => {
                 self.tools.insert(call.tool_id.clone(), i);
             }
-            ConversationItem::Permission { outcome: None, .. } => {
-                self.requests.insert(i);
-                if is_new_request && self.selected.is_none() {
-                    self.selected = Some(i);
-                }
+            ConversationItem::Permission {
+                request_key,
+                outcome: None,
+                ..
+            } => {
+                self.unanswered.insert(*request_key, i);
             }
             _ => {}
         }
@@ -132,22 +141,50 @@ impl Presentation {
 
     fn replace(&mut self, i: usize, item: &Arc<ConversationItem>) {
         let old = &self.rows[i].item;
-        let same_request = pending_key(old) == pending_key(item);
+        if let Some(key) = pending_key(old) {
+            self.unanswered.remove(&key);
+        }
         if let ConversationItem::Tool { call, .. } = old.as_ref() {
             self.tools.remove(&call.tool_id);
         }
-        if !same_request && self.requests.remove(&i) && self.selected == Some(i) {
-            self.selected = self
-                .requests
-                .range(i..)
-                .next()
-                .or(self.requests.first())
-                .copied();
-        }
-        self.register(i, item, !same_request);
+        self.register(i, item);
         self.rows[i].item = item.clone();
         self.rows[i].card.take();
         self.remeasure(i);
+    }
+
+    fn sync_permissions(&mut self, live_keys: Option<&[u64]>) {
+        // Old daemons deduced pending controls from unanswered rows. New
+        // daemons can retire a request without adding a transcript decision.
+        let listed = live_keys.map(|keys| {
+            keys.iter()
+                .filter_map(|key| self.unanswered.get(key))
+                .copied()
+        });
+        let unchanged = if let Some(mut listed) = listed.clone() {
+            listed.clone().count() == self.requests.len()
+                && listed.all(|i| self.requests.contains(&i))
+        } else {
+            self.unanswered.len() == self.requests.len()
+                && self.unanswered.values().all(|i| self.requests.contains(i))
+        };
+        if unchanged {
+            return;
+        }
+        let current: BTreeSet<_> = if let Some(listed) = listed {
+            listed.collect()
+        } else {
+            self.unanswered.values().copied().collect()
+        };
+        self.selected = match self.selected {
+            Some(i) if current.contains(&i) => Some(i),
+            Some(i) => current.range(i..).next().or(current.first()).copied(),
+            None => current.difference(&self.requests).next().copied(),
+        };
+        for &i in current.symmetric_difference(&self.requests) {
+            self.remeasure(i);
+        }
+        self.requests = current;
     }
 
     pub fn remeasure(&self, i: usize) {
@@ -245,18 +282,18 @@ mod tests {
             })
         };
         let mut items = vec![long_message("")];
-        scene.sync(1, 1, &items, None);
+        scene.sync(1, 1, &items, None, None);
         scene.list.scroll_to(gpui::ListOffset {
             item_ix: 0,
             offset_in_item: XL,
         });
         items[0] = long_message("next line");
         items.push(message(2));
-        scene.sync(1, 3, &items, Some(1));
+        scene.sync(1, 3, &items, Some(1), None);
         let anchor = scene.list.logical_scroll_top();
         assert_eq!(anchor.item_ix, 0);
         assert_eq!(anchor.offset_in_item, XL);
-        scene.sync(2, 3, &items, None);
+        scene.sync(2, 3, &items, None, None);
         assert_eq!(scene.list.logical_scroll_top().item_ix, items.len());
     }
 
@@ -264,16 +301,16 @@ mod tests {
     fn permits_late_tool_details_and_independent_requests() {
         let mut scene = Presentation::new();
         let mut items = vec![tool(1, "unrelated"), request(2, "target")];
-        scene.sync(1, 5, &items, None);
+        scene.sync(1, 5, &items, None, None);
         assert_eq!(scene.selected, Some(1));
         assert_eq!(scene.tool("target"), None);
         scene.selected = None; // closed locally, not approved
         items.push(tool(3, "target"));
-        scene.sync(1, 6, &items, Some(2));
+        scene.sync(1, 6, &items, Some(2), None);
         assert_eq!(scene.tool("target"), Some(2));
         assert_eq!(scene.selected, None);
         items.push(request(4, "unrelated"));
-        scene.sync(1, 7, &items, Some(3));
+        scene.sync(1, 7, &items, Some(3), None);
         assert_eq!(scene.selected, Some(3));
         assert_eq!(scene.neighbors(3), (Some(1), None));
         assert_eq!(scene.neighbors(1), (None, Some(3)));
@@ -300,15 +337,15 @@ mod tests {
                 option_id: "opaque".into(),
             },
         );
-        scene.sync(1, 4, &items, None);
+        scene.sync(1, 4, &items, None, None);
         assert_eq!(scene.selected.and_then(|i| scene.request_key(i)), Some(8));
         decide(&mut items[1], PermissionOutcome::Cancelled);
-        scene.sync(1, 5, &items, Some(1));
+        scene.sync(1, 5, &items, Some(1), None);
         assert_eq!(scene.selected.and_then(|i| scene.request_key(i)), Some(9));
         decide(&mut items[2], PermissionOutcome::Cancelled);
-        scene.sync(1, 6, &items, Some(2));
+        scene.sync(1, 6, &items, Some(2), None);
         assert_eq!(scene.selected, None);
-        scene.sync(2, 6, &items, None);
+        scene.sync(2, 6, &items, None, None);
         assert_eq!(scene.selected, None);
         assert!(scene.pending_request(7).is_none());
     }
@@ -317,16 +354,31 @@ mod tests {
     fn coalesced_changes_replace_indexes_and_reattach_drops_old_requests() {
         let mut scene = Presentation::new();
         let mut items = vec![tool(1, "old"), request(2, "old"), request(3, "next")];
-        scene.sync(1, 3, &items, None);
+        scene.sync(1, 3, &items, None, None);
         items[0] = tool(1, "next");
         items[1] = message(2);
-        scene.sync(1, 5, &items, Some(1));
+        scene.sync(1, 5, &items, Some(1), None);
         assert_eq!(scene.tool("old"), None);
         assert_eq!(scene.tool("next"), Some(0));
         assert_eq!(scene.selected, Some(2));
-        scene.sync(2, 5, &[message(1)], None);
+        scene.sync(2, 5, &[message(1)], None, None);
         assert_eq!(scene.selected, None);
         assert!(scene.requests.is_empty());
         assert_eq!(scene.tool("next"), None);
+    }
+
+    #[test]
+    fn dismissing_live_permissions_closes_approvals_without_removing_history() {
+        let mut scene = Presentation::new();
+        let items = [request(2, "edit")];
+        scene.sync(1, 3, &items, None, Some(&[2]));
+        assert_eq!(scene.selected, Some(0));
+        // A controls-only update keeps exactly the same transcript revision.
+        scene.sync(1, 3, &items, None, Some(&[]));
+        assert_eq!(scene.selected, None);
+        assert!(scene.pending_request(2).is_none());
+        assert_eq!(scene.rows[0].item, items[0]);
+        scene.sync(2, 3, &items, None, Some(&[]));
+        assert!(scene.pending_request(2).is_none());
     }
 }

@@ -79,7 +79,9 @@ struct SessionWindow {
     first_roster: bool,
     creating: bool,
     settings: settings::Settings,
-    settings_busy: bool,
+    policy: watch::Sender<bool>,
+    shell_tsp: bool,
+    settings_dialog: Option<settings::SettingsDialog>,
     plugins: plugin_ui::PluginUi,
     error: Option<String>,
     _updates: Task<()>,
@@ -91,6 +93,7 @@ impl SessionWindow {
         available: oneshot::Receiver<DaemonClient>,
         io: runtime::Handle,
         settings: settings::Settings,
+        policy: watch::Sender<bool>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -139,7 +142,9 @@ impl SessionWindow {
             first_roster: true,
             creating: false,
             settings,
-            settings_busy: false,
+            policy,
+            shell_tsp: false,
+            settings_dialog: None,
             plugins,
             error: None,
             _updates: updates,
@@ -148,6 +153,23 @@ impl SessionWindow {
 
     fn set_view(&mut self, view: SessionView, window: &mut Window, cx: &mut Context<Self>) {
         if let SessionView::Ready(new) = &view {
+            let Some(policy) = new
+                .desktop_policy
+                .filter(|p| p.enabled == self.settings.native_ui())
+            else {
+                // A ready cut already in flight can predate the user's save.
+                return;
+            };
+            if !matches!(&self.view, SessionView::Ready(old) if old.desktop_policy == Some(policy))
+            {
+                self.shell_tsp = policy.shell_tsp;
+                let appearance = self.settings.appearance(policy.shell_tsp);
+                for tab in &self.tabs.open {
+                    tab.view.grid.update(cx, |grid, cx| {
+                        grid.set_appearance(appearance.clone(), window, cx)
+                    });
+                }
+            }
             if !matches!(&self.view, SessionView::Ready(old)
                 if Arc::ptr_eq(&old.sessions, &new.sessions)
                     && Arc::ptr_eq(&old.agents, &new.agents)
@@ -161,6 +183,7 @@ impl SessionWindow {
         }
         self.view = view;
         self.sync_browser(cx);
+        self.keep_settings_focus(window, cx);
         cx.notify();
     }
 }
@@ -218,7 +241,12 @@ impl Render for SessionWindow {
             .text_color(rgb(c.ink))
             .text_size(BODY)
             .line_height(LINE);
-        self.arrange_window(page, c, window, cx)
+        let page = self.arrange_window(page, c, window, cx);
+        if let Some(dialog) = self.render_settings(c, cx) {
+            div().relative().size_full().child(page).child(dialog)
+        } else {
+            page
+        }
     }
 }
 
@@ -226,13 +254,14 @@ async fn observe(
     config: Option<PathBuf>,
     updates: watch::Sender<SessionView>,
     available: oneshot::Sender<DaemonClient>,
+    native_ui: watch::Receiver<bool>,
 ) {
     let result = async {
         let client = ensure_daemon(config.as_deref(), STARTUP_TIMEOUT).await?;
         if available.send(client.clone()).is_err() {
             return Ok(());
         }
-        client.watch(&updates).await
+        client.watch_desktop(&updates, native_ui).await
     }
     .await;
     if let Err(error) = result {
@@ -285,8 +314,9 @@ fn main() -> Result<()> {
             if let Err(error) = cx.open_window(options, move |window, cx| {
                 let (tx, rx) = watch::channel(SessionView::Connecting);
                 let (available, client) = oneshot::channel();
-                io.spawn(observe(config, tx, available));
-                cx.new(|cx| SessionWindow::new(rx, client, io, settings, window, cx))
+                let (policy, native_ui) = watch::channel(settings.native_ui());
+                io.spawn(observe(config, tx, available, native_ui));
+                cx.new(|cx| SessionWindow::new(rx, client, io, settings, policy, window, cx))
             }) {
                 eprintln!("Cannot open the Astynomux window: {error:#}");
                 std::process::exit(1);

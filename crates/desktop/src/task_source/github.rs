@@ -4,11 +4,12 @@ mod push;
 mod remote;
 mod reports;
 
-use super::{Checkout, checked, git, git::Base, run};
+use super::{Checkout, checked, git, git::Base};
 use anyhow::{Context, Result, bail, ensure};
+use astynomux_client::PullRequestLink;
+use astynomux_core::github_cli::GitHubCli;
 use remote::Remote;
 use serde::{Deserialize, de::DeserializeOwned};
-use std::{io, process::Stdio};
 use tokio::process::Command;
 
 #[derive(Clone, Debug)]
@@ -51,41 +52,9 @@ pub(crate) struct Check {
     pub url: Option<String>,
 }
 
-// Whitelist the platform/user context needed to find trusted executables and
-// the user's gh keyring. Do not inherit tracing, endpoint overrides, helpers,
-// proxy configuration, or unscoped token/header environment overrides.
-fn clean_command(program: &str) -> Command {
-    let mut cmd = Command::new(program);
-    cmd.env_clear().stdin(Stdio::null()).kill_on_drop(true);
-    for key in [
-        "PATH",
-        "HOME",
-        "USER",
-        "LOGNAME",
-        "TMPDIR",
-        "TMP",
-        "TEMP",
-        "SystemRoot",
-        "WINDIR",
-        "USERPROFILE",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "PATHEXT",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_RUNTIME_DIR",
-        "DBUS_SESSION_BUS_ADDRESS",
-    ] {
-        if let Some(v) = std::env::var_os(key) {
-            cmd.env(key, v);
-        }
-    }
-    cmd
-}
-
 struct Api {
     repo: String,
-    cwd: tempfile::TempDir,
+    cli: GitHubCli,
 }
 trait Page<T> {
     fn rows(self) -> Vec<T>;
@@ -98,50 +67,13 @@ impl<T> Page<T> for Vec<T> {
 
 impl Api {
     fn command(&self) -> Command {
-        let mut cmd = clean_command("gh");
-        for key in ["GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR"] {
-            if let Some(v) = std::env::var_os(key) {
-                cmd.env(key, v);
-            }
-        }
-        cmd.current_dir(self.cwd.path())
-            .env("GH_HOST", "github.com")
-            .env("GH_REPO", format!("github.com/{}", self.repo))
-            .env("GH_TELEMETRY", "false")
-            .env("DO_NOT_TRACK", "1")
-            .env("GH_NO_UPDATE_NOTIFIER", "1")
-            .env("GH_NO_EXTENSION_UPDATE_NOTIFIER", "1")
-            .env("GH_PROMPT_DISABLED", "1")
-            .env("GH_SPINNER_DISABLED", "1")
-            .env("NO_COLOR", "1");
-        cmd
+        self.cli.command(&self.repo)
     }
     fn request(&self) -> Command {
-        let mut cmd = self.command();
-        cmd.args(["api", "--hostname", "github.com"]);
-        cmd
-    }
-    async fn json<T: DeserializeOwned>(&self, cmd: &mut Command) -> Result<T> {
-        let output = run(cmd).await.map_err(|err| {
-            if err.chain().any(|e| {
-                e.downcast_ref::<io::Error>()
-                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
-            }) {
-                anyhow::anyhow!("GitHub CLI (gh) is not installed or not on PATH")
-            } else {
-                err
-            }
-        })?;
-        ensure!(
-            output.status.success(),
-            "GitHub request failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-        serde_json::from_slice(&output.stdout).context("Unexpected GitHub response")
+        self.cli.request(&self.repo)
     }
     async fn get<T: DeserializeOwned>(&self, suffix: &str) -> Result<T> {
-        self.json(self.request().arg(format!("repos/{}/{suffix}", self.repo)))
-            .await
+        GitHubCli::json(self.request().arg(format!("repos/{}/{suffix}", self.repo))).await
     }
     async fn list<T: DeserializeOwned>(&self, suffix: &str) -> Result<Vec<T>> {
         self.pages::<T, Vec<T>>(suffix).await
@@ -175,21 +107,20 @@ impl Api {
         }
         let (owner, name) = self.repo.split_once('/').unwrap();
         const QUERY: &str = "query=query($owner:String!,$name:String!,$source:String!,$base:String!){repository(owner:$owner,name:$name){nameWithOwner isArchived viewerPermission source:ref(qualifiedName:$source){target{oid}} base:ref(qualifiedName:$base){target{oid}}}}";
-        let graph: Graph = self
-            .json(self.request().args([
-                "graphql",
-                "-f",
-                QUERY,
-                "-f",
-                &format!("owner={owner}"),
-                "-f",
-                &format!("name={name}"),
-                "-f",
-                &format!("source=refs/heads/{source}"),
-                "-f",
-                &format!("base=refs/heads/{}", base.unwrap_or(source)),
-            ]))
-            .await?;
+        let graph: Graph = GitHubCli::json(self.request().args([
+            "graphql",
+            "-f",
+            QUERY,
+            "-f",
+            &format!("owner={owner}"),
+            "-f",
+            &format!("name={name}"),
+            "-f",
+            &format!("source=refs/heads/{source}"),
+            "-f",
+            &format!("base=refs/heads/{}", base.unwrap_or(source)),
+        ]))
+        .await?;
         let r = graph
             .data
             .repository
@@ -219,19 +150,18 @@ impl Api {
         }
         const QUERY: &str = "query=query($owner:String!,$name:String!,$oid:GitObjectID!){repository(owner:$owner,name:$name){object(oid:$oid){oid}}}";
         let (owner, name) = self.repo.split_once('/').unwrap();
-        let graph: Graph = self
-            .json(self.request().args([
-                "graphql",
-                "-f",
-                QUERY,
-                "-f",
-                &format!("owner={owner}"),
-                "-f",
-                &format!("name={name}"),
-                "-f",
-                &format!("oid={}", remote::oid(sha)?),
-            ]))
-            .await?;
+        let graph: Graph = GitHubCli::json(self.request().args([
+            "graphql",
+            "-f",
+            QUERY,
+            "-f",
+            &format!("owner={owner}"),
+            "-f",
+            &format!("name={name}"),
+            "-f",
+            &format!("oid={}", remote::oid(sha)?),
+        ]))
+        .await?;
         Ok(graph.data.repository.object.is_some_and(|o| o.oid == sha))
     }
 }
@@ -278,7 +208,7 @@ impl Session {
         }
         let api = Api {
             repo: remote.repo.clone(),
-            cwd: tempfile::tempdir()?,
+            cli: GitHubCli::new()?,
         };
         let repository = api.repository(&checkout.branch, target).await?;
         Ok(Self {
@@ -443,7 +373,7 @@ pub(crate) async fn create(
     checkout: &Checkout,
     base: &Base,
     expected_repository: &str,
-) -> Result<String> {
+) -> Result<(PullRequestLink, String)> {
     let current = super::git::base(checkout).await?;
     guard_base(&current, base)?;
     let session = Session::open(
@@ -490,28 +420,34 @@ pub(crate) async fn create(
     } else {
         title
     };
-    let pr: Created = api
-        .json(api.request().args([
-            "--method",
-            "POST",
-            &format!("repos/{}/pulls", api.repo),
-            "-f",
-            &format!("head={}", checkout.branch),
-            "-f",
-            &format!("base={target}"),
-            "-f",
-            &format!("title={title}"),
-        ]))
-        .await
-        .context("Could not confirm PR creation. Refresh before trying again")?;
+    let pr: Created = GitHubCli::json(api.request().args([
+        "--method",
+        "POST",
+        &format!("repos/{}/pulls", api.repo),
+        "-f",
+        &format!("head={}", checkout.branch),
+        "-f",
+        &format!("base={target}"),
+        "-f",
+        &format!("title={title}"),
+    ]))
+    .await
+    .context("Could not confirm PR creation. Refresh before trying again")?;
     ensure!(
-        pr.html_url.eq_ignore_ascii_case(&format!(
-            "https://github.com/{}/pull/{}",
-            api.repo, pr.number
-        )),
+        pr.number > 0
+            && pr.html_url.eq_ignore_ascii_case(&format!(
+                "https://github.com/{}/pull/{}",
+                api.repo, pr.number
+            )),
         "Unexpected created PR URL; refresh the session to see the pull request"
     );
-    Ok(pr.html_url)
+    Ok((
+        PullRequestLink {
+            repository: session.api.repo,
+            number: pr.number,
+        },
+        pr.html_url,
+    ))
 }
 
 #[cfg(test)]

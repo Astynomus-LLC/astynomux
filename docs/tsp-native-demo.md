@@ -6,10 +6,10 @@ The comparison uses actual 1160 × 800 logical-pixel windows: Astynomux on Ubunt
 
 ## Try it
 
-1. Run `cargo build`, then open `target/debug/astynomux` (`.exe` on Windows). With **Settings → Native agent UI** on, open a **new terminal tab or split**. Run an ordinary shell command, then `omp --offline` with a locally configured model. No tree is needed for the shell command.
+1. Run `cargo build`, then open `target/debug/astynomux` (`.exe` on Windows). With **Settings → Native agent UI** on, type the bare command `omp` in a supported interactive shell. `omp --offline` is now deliberately raw in these shells. To reproduce the **explicit 1.8** path measured below, create a pane with `tsp:true` first; see [launch interception](conversation-demo.md#type-the-command).
 2. Click the model chip. Type to filter the catalogue. Click a different row to **highlight** it; **Choose**, double-click, or the application's Enter key **commits** it. Which models, reasoning levels and other actions exist is up to omp. Type a draft and use Shift+Left to select text. No inference request is needed for these steps.
 3. Clear the draft and enter `/quit`. Type `echo handback-ok` in the same pane. Start omp again: no reattach is required.
-4. Turn native UI **off** while omp is running. The pane shows the **actual underlying grid**, not a row reconstruction. Start a **new** terminal tab or split and run the same omp command: it now uses its normal CLI. Use Alt+P in the CLI to open the terminal picker. Turning native UI back on does not convert that plain process into a TSP producer.
+4. Turn native UI **off** while omp is running. The pane shows the **actual underlying grid**, not a row reconstruction. Return to the shell and type `omp` again: it now uses its normal CLI. Use Alt+P in the CLI to open the terminal picker. Turning native UI back on does not convert that plain process into a TSP producer.
 
 ## What the windows and daemon actually did
 

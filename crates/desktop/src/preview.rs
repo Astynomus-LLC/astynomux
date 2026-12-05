@@ -55,6 +55,7 @@ impl SessionWindow {
     pub(super) fn sync_browser(&mut self, cx: &mut Context<Self>) {
         let selected = self.tabs.active().filter(|_| {
             !self.plugins.occupies_workspace()
+                && self.settings_dialog.is_none()
                 && self.preview.open
                 && matches!(self.view, SessionView::Ready(_))
         });
@@ -125,6 +126,7 @@ mod tests {
             pane: id + 1,
             worktree: None,
             running: Some(true),
+            settlement: Default::default(),
         };
         let old = [session(1), session(3)];
         let next = [session(3), session(5)];

@@ -20,6 +20,8 @@ Each tab is a **view of one daemon session**. At startup the window opens the fi
 
 One session gets one row. In a split, the highest-priority observed pane supplies both the status and the click target. Ties favor the daemon-focused pane, then the lowest pane ID; equally ranked sessions keep their roster order. **Idle** counts adapter-configured sessions with no reported agent state; **Unclassified** keeps ordinary shells reachable without counting them as agents. The footer counts classified or adapter-configured *panes*. A shell does not reveal the name of a program later typed into it.
 
+Use the **⋯** menu on a session row to pin, settle, un-settle, or disable auto-settle for that session. You can also drag a row to **Settled** or back to **Active**. Settling unpins the session without deleting it. Un-settling or sending a new message brings it to the top of Active. **Undo** is available for five seconds; it restores sidebar state, not a stopped process. A settled tab still shows its retained terminal output or conversation. To stop a dedicated terminal action on settle, use `astynomux-cli stop-on-settle ID on [PANE]`.
+
 Click a pane to focus it. Its header shows the adapter or launch program and the launch directory. **Pane…** contains **Split right**, **Split down**, resizing, and **Close pane…**, which confirms before terminating the pane. The cursor and thin border mark the input target. The **× on a tab** only detaches: you can reopen it from the sidebar. Switching tabs does not resize or signal either session.
 
 Resize the window to fit the visible session. **Cols / Rows** changes the selected pane in cells; **Fit window** returns to the available space. The daemon splits in halves, with the odd cell on the right/bottom: changing a leaf's size changes the session canvas and can resize siblings, not move a divider independently. An already attached or stopped session opens at its existing size. Scroll the wheel/trackpad for retained history. **Shift+Page Up/Down** also scrolls in plain keyboard mode; in Kitty mode these are application keys. Output does not reset your position; scroll back to the live bottom to follow again.
@@ -35,7 +37,7 @@ Terminal panes render direct [Kitty inline images](docs/kitty-demo.md) and send 
 | Next / previous tab | Ctrl-Tab / Ctrl-Shift-Tab | Ctrl-Tab / Ctrl-Shift-Tab |
 | Split right / down | Cmd-D / Cmd-Shift-D | Ctrl-Shift-D / Ctrl-Shift-E |
 | Close pane (confirm) | Cmd-Shift-W | Ctrl-Alt-W |
-| Native agent UI settings | Cmd-, | Ctrl-, |
+| Settings | Cmd-, | Ctrl-, |
 | Quit desktop | Cmd-Q | Ctrl-Shift-Q |
 
 The desktop uses one compact dark frame on all surfaces. [Astynomux beside the supplied Herdr reference](docs/desktop-comparison.png) (Astynomux on the left; both windows 1800 × 1130 logical pixels). [Task surface with a native browser preview](docs/desktop-task-preview.png). Terminal text defaults to **14 px Menlo** on macOS, **DejaVu Sans Mono** on Linux and **Consolas** on Windows. PTY programs own their output and explicit RGB colors; the desktop does not parse tool calls from terminal text. **Settings** controls native agent UI. **Add machine** remains disabled.
@@ -114,13 +116,17 @@ The CLI appends received history to the host terminal's scrollback; it does not 
 
 Even when the daemon was launched from a Git hook, the child does not inherit repo-local overrides such as `GIT_DIR` or `GIT_INDEX_FILE` that would point it back at the original checkout.
 
-### Run omp natively in a terminal
+### Type a harness command in a pane
 
-With **Settings → Native agent UI** on, open a **new terminal tab or split** and run `omp`. A compatible omp negotiates with the daemon; its composer, model chip and pickers then replace terminal cells in that pane. Keyboard input still goes to that PTY. Clicking a native control sends a single addressed gesture. The app, not the renderer, owns the selection and the draft.
+With **Settings → Native agent UI** on, type **`omp`** to open oh-my-pi's native composer, model chip and pickers. By default **`codex`**, **`claude`**, **`gemini`** and **`opencode`** run their own terminal UIs. There is no chat to open before a harness starts.
 
-With no tree the pane shows real terminal output. When the surface closes, output returns to rows; a quiet picker does not time out. Turn native UI **off before opening a new tab or split** to run the plain CLI. Turning it off during a native run reveals the existing PTY grid immediately, but omp does not also paint a row copy of its native UI. The desktop never restarts the process to switch backends. Older daemons and terminals launched without TSP remain ordinary terminals.
+To opt a command into native rendering, set the top-level `intercept_harnesses = ["omp", "codex"]` in the [daemon config](#configuration). The list replaces the default; `[]` leaves every command to the shell. Config changes require a daemon restart, which stops live shells. To try a native conversation **once** without a restart, use [an explicit ACP session](#start-an-acp-conversation) instead: it doesn't change how typing that command behaves.
 
-[Native omp demo and Tern comparison](docs/tsp-native-demo.md) · [Retained tree protocol](PROTOCOL.md#retained-ui-tree-stream-18)
+Use **Return to shell** to end an intercepted invocation, or `/quit` in omp. The shell keeps its directory, variables, history and pane. Closing a **tab** only detaches. With native UI off, even a listed command runs raw on its next launch. Changing the setting does not kill an agent already running.
+
+Only a bare command at a supported interactive prompt is eligible. `codex --version`, `claude --help`, scripts, pipes and redirected commands keep the original terminal and exit status. No global PATH shim or edits to shell dotfiles. Existing `create_acp`, `create_acp_adapter`, and explicit `create`/`split` with `tsp:true` remain separate launch modes.
+
+[Launch demo and constraints](docs/conversation-demo.md#type-the-command) · [Foreground protocol](PROTOCOL.md#shell-foregrounds-19) · [Native omp comparison](docs/tsp-native-demo.md)
 
 ### Start an ACP conversation
 
@@ -194,6 +200,7 @@ All three executables accept `--config PATH`. On the CLI, put it before the comm
 | `socket_path` | `astynomux.sock` inside `data_dir` | Filesystem AF_UNIX endpoint, not a TCP address |
 | `daemon_binary` | Unset | Optional desktop launch override, e.g. `daemon_binary = "../bin/astynomux-core"`; not needed to join a running daemon |
 | `scrollback_lines` | `10000` | Primary-screen physical rows per pane; `0` disables history, maximum `100000` |
+| `intercept_harnesses` | `["omp"]` | Bare commands eligible for native UI when enabled. Valid names: `omp`, `codex`, `claude`, `gemini`, `opencode`. Does not restrict explicit ACP sessions. |
 | `harnesses` | Built-in headless CLI prefixes | Optional table mapping a native harness name to an executable and literal argv prefix. No shell expansion; the daemon appends **one** prompt argument. |
 | `schedules` | `[]` | Array of versioned UTC cron declarations; the daemon fires them without clients. |
 
@@ -204,6 +211,22 @@ data_dir = "data"
 socket_path = "run/astynomux.sock"
 scrollback_lines = 4096
 ```
+
+### Session settling
+
+**Settings → Session settling** saves these daemon rules in the app config and applies them without a restart:
+
+```toml
+[settling]
+inactivity_days = 3      # 0 turns the inactivity rule off
+settle_closed_pr = true  # merged or closed
+cleanup_merged_pr = true
+# cleanup_after_days = 30 # omit to disable; 0 waits only for the undo window
+```
+
+The task surface links a confirmed GitHub PR to the session. You can also use `astynomux-cli link-pr ID OWNER/REPO NUMBER`. The daemon checks that exact PR using the host's `gh`, even with the desktop closed; unavailable or failed reads are not a merge. A pin, an opt-out, active work or a pending request blocks auto-settle. An integrated Bash, Zsh or Fish shell must report an idle prompt with no jobs before settling can close it; other shells stay open unless explicitly marked as actions. Dismissed permissions remain in ACP history, unanswered.
+
+Cleanup waits until the five-second Undo window has passed. It uses non-forced Git worktree removal, keeps the assigned branch and session history, and skips live, dirty, locked or switched worktrees. Untracked and ignored files both protect a checkout. Astynomux checks its own terminals' launch directories and providers' workspaces; it cannot track unrelated OS processes or a raw shell's later `cd`. Stop external programs and editors using a managed checkout before relying on automatic cleanup. Un-settling after cleanup does not recreate the checkout.
 
 A missing config file uses defaults; invalid TOML, unknown keys, invalid values and unreadable files are errors. Use **private data and socket directories**. On Unix newly created directories are owner-only; do not use `/tmp` itself as either directory. Keep the socket path short enough for `sockaddr_un`. After a crash the daemon can reclaim its own stale endpoint. It refuses live listeners and unrelated files or sockets; investigate an unrecognized endpoint rather than removing it blindly.
 
@@ -234,6 +257,7 @@ cargo test
 cargo test -p astynomux task_
 cargo test -p astynomux-client
 cargo test -p astynomux-cli --test desktop_client
+cargo test -p astynomux-core --test acp_e2e settling -- --nocapture
 cargo test -p astynomux-cli --test daemon_e2e two_clients -- --nocapture
 cargo test -p astynomux-cli --test persistence -- --nocapture
 cargo test -p astynomux-cli --test agent_events -- --nocapture

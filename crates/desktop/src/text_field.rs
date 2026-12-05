@@ -15,6 +15,8 @@ pub(super) enum FieldKind {
     PluginPath,
     PluginArgs,
     FileSlug,
+    InactivityDays,
+    CleanupDays,
     #[default]
     Message,
 }
@@ -357,6 +359,8 @@ impl TextField {
                 FieldKind::PluginPath => "Local package folder or .js file…",
                 FieldKind::PluginArgs => "null",
                 FieldKind::FileSlug => "New filename without extension…",
+                FieldKind::InactivityDays => "Days",
+                FieldKind::CleanupDays => "Off",
                 FieldKind::Message => "Message the agent…",
             }
             .into()
@@ -545,6 +549,8 @@ impl Render for TextField {
                         FieldKind::PluginPath => "plugin-package-path",
                         FieldKind::PluginArgs => "plugin-command-args",
                         FieldKind::FileSlug => "clone-file-name",
+                        FieldKind::InactivityDays => "settings-inactivity-days",
+                        FieldKind::CleanupDays => "settings-cleanup-days",
                         FieldKind::Message => "conversation-message",
                     })
                     .h(XL)

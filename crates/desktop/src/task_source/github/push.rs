@@ -1,6 +1,7 @@
 use super::super::{Checkout, checked, run};
-use super::{Api, clean_command, remote};
+use super::{Api, remote};
 use anyhow::{Context, Result, ensure};
+use astynomux_core::github_cli::clean_command;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::path::Path;
 use tokio::process::Command;

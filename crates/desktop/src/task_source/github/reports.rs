@@ -83,6 +83,10 @@ pub(super) async fn pull(api: &Api, branch: &str, base: Option<&str>) -> Result<
         p
     };
     ensure!(
+        selected.number > 0 && selected.state == "open",
+        "Unexpected pull request identity or state in the open pull request list"
+    );
+    ensure!(
         selected.html_url.eq_ignore_ascii_case(&format!(
             "https://github.com/{}/pull/{}",
             api.repo, selected.number

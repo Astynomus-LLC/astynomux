@@ -60,6 +60,12 @@ pub(super) fn peer_error(error: &anyhow::Error, code: &str) -> bool {
         .is_some_and(|e| e.code == code)
 }
 
+pub(super) fn unknown_native_ui_request(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<PeerError>().is_some_and(|e| {
+        e.code == "invalid_message" && e.message.starts_with("unknown variant `set_native_ui`,")
+    })
+}
+
 pub(super) fn recoverable(error: &anyhow::Error) -> bool {
     use io::ErrorKind::*;
     error.is::<time::error::Elapsed>()

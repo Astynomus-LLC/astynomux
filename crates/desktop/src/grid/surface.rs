@@ -16,21 +16,26 @@ use crate::{
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(super) enum Surface {
-    Terminal,
-    Conversation,
-    Disabled,
+    Terminal(Option<u64>),
+    Conversation(Option<u64>),
+    Disabled(Option<u64>),
     Stopped,
 }
 
 impl Surface {
     /// `mode: acp` is published only after the daemon completes the handshake.
     /// A PTY classifier (even a high-confidence one) has no transcript.
-    pub(super) fn for_pane(mode: PaneMode, running: bool, native_ui: bool) -> Self {
+    pub(super) fn for_pane(
+        mode: PaneMode,
+        launch: Option<u64>,
+        running: bool,
+        native_ui: bool,
+    ) -> Self {
         match mode {
-            PaneMode::Terminal => Self::Terminal,
+            PaneMode::Terminal => Self::Terminal(launch),
             PaneMode::Acp if !running => Self::Stopped,
-            PaneMode::Acp if native_ui => Self::Conversation,
-            PaneMode::Acp => Self::Disabled,
+            PaneMode::Acp if native_ui => Self::Conversation(launch),
+            PaneMode::Acp => Self::Disabled(launch),
         }
     }
 }
@@ -38,7 +43,10 @@ impl Surface {
 pub(super) enum Mounted {
     Terminal(Entity<TerminalPane>),
     Conversation(Entity<ConversationPane>),
-    NoPty { stopped: bool, focus: FocusHandle },
+    NoPty {
+        surface: Surface,
+        focus: FocusHandle,
+    },
 }
 
 impl Mounted {
@@ -52,7 +60,7 @@ impl Mounted {
         cx: &mut Context<super::SessionGrid>,
     ) -> Self {
         match kind {
-            Surface::Terminal => Self::Terminal(cx.new(|cx| {
+            Surface::Terminal(_) => Self::Terminal(cx.new(|cx| {
                 TerminalPane::new(
                     session,
                     tile,
@@ -62,24 +70,21 @@ impl Mounted {
                     cx,
                 )
             })),
-            Surface::Conversation => {
-                Self::Conversation(cx.new(|cx| {
-                    ConversationPane::new(session, tile.id, client.clone(), io.clone(), cx)
-                }))
-            }
-            Surface::Disabled | Surface::Stopped => Self::NoPty {
-                stopped: kind == Surface::Stopped,
+            Surface::Conversation(launch) => Self::Conversation(cx.new(|cx| {
+                ConversationPane::new(session, tile.id, launch, client.clone(), io.clone(), cx)
+            })),
+            Surface::Disabled(_) | Surface::Stopped => Self::NoPty {
+                surface: kind,
                 focus: cx.focus_handle(),
             },
         }
     }
 
-    pub(super) fn matches(&self, expected: Surface) -> bool {
+    pub(super) fn surface(&self, cx: &App) -> Surface {
         match self {
-            Self::Terminal(_) => expected == Surface::Terminal,
-            Self::Conversation(_) => expected == Surface::Conversation,
-            Self::NoPty { stopped: true, .. } => expected == Surface::Stopped,
-            Self::NoPty { stopped: false, .. } => expected == Surface::Disabled,
+            Self::Terminal(t) => Surface::Terminal(t.read(cx).launch),
+            Self::Conversation(c) => Surface::Conversation(c.read(cx).launch),
+            Self::NoPty { surface, .. } => *surface,
         }
     }
 
@@ -110,13 +115,13 @@ impl Mounted {
                 })
                 .child(div().relative().size_full().child(view.clone()))
                 .into_any_element(),
-            Self::NoPty { stopped, focus } => {
-                let (title, detail) = if *stopped {
+            Self::NoPty { surface, focus } => {
+                let (title, detail) = if *surface == Surface::Stopped {
                     ("Harness stopped", "There is no running agent in this pane.")
                 } else {
                     (
                         "Native conversations are off",
-                        "This agent uses stdio, not a terminal. Open a terminal tab to run its CLI, or turn native UI on in Settings.",
+                        "This agent uses stdio, not a terminal. Turn native UI on in Settings to resume the conversation.",
                     )
                 };
                 div()
@@ -169,22 +174,39 @@ mod tests {
         for setting in [true, false] {
             for running in [true, false] {
                 assert_eq!(
-                    Surface::for_pane(PaneMode::Terminal, running, setting),
-                    Surface::Terminal
+                    Surface::for_pane(PaneMode::Terminal, None, running, setting),
+                    Surface::Terminal(None)
                 );
             }
             assert_eq!(
-                Surface::for_pane(PaneMode::Acp, false, setting),
+                Surface::for_pane(PaneMode::Acp, None, false, setting),
                 Surface::Stopped
             );
         }
         assert_eq!(
-            Surface::for_pane(PaneMode::Acp, true, true),
-            Surface::Conversation
+            Surface::for_pane(PaneMode::Acp, None, true, true),
+            Surface::Conversation(None)
         );
         assert_eq!(
-            Surface::for_pane(PaneMode::Acp, true, false),
-            Surface::Disabled
+            Surface::for_pane(PaneMode::Acp, None, true, false),
+            Surface::Disabled(None)
         );
+    }
+
+    #[test]
+    fn consecutive_foregrounds_and_handback_never_reuse_an_attachment() {
+        for enabled in [false, true] {
+            let shell = Surface::for_pane(PaneMode::Terminal, None, true, enabled);
+            for mode in [PaneMode::Terminal, PaneMode::Acp] {
+                let first = Surface::for_pane(mode, Some(41), true, enabled);
+                let second = Surface::for_pane(mode, Some(42), true, enabled);
+                assert_ne!(first, second);
+                assert_ne!(shell, first);
+                assert_ne!(second, shell);
+                if mode == PaneMode::Acp && !enabled {
+                    assert_eq!(second, Surface::Disabled(Some(42)));
+                }
+            }
+        }
     }
 }

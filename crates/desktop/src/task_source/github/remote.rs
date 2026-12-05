@@ -1,5 +1,6 @@
 use super::super::{Checkout, checked, git, run};
 use anyhow::{Context, Result, bail, ensure};
+use astynomux_core::github_cli::validate_repository;
 use std::path::{Path, PathBuf};
 
 pub(super) struct Remote {
@@ -28,29 +29,9 @@ fn repository(url: &str) -> Result<String> {
     })
     .context("Not a supported GitHub.com remote (expected a GitHub HTTPS or SSH repository URL)")?;
     let path = path.strip_suffix('/').unwrap_or(path);
-    let (owner, name) = path
-        .split_once('/')
-        .context("GitHub remote is missing its repository name")?;
-    let name = name.strip_suffix(".git").unwrap_or(name);
-    ensure!(
-        !owner.is_empty()
-            && !owner.starts_with('-')
-            && !owner.ends_with('-')
-            && owner
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
-        "Invalid GitHub owner in remote URL"
-    );
-    ensure!(
-        !name.is_empty()
-            && !matches!(name, "." | "..")
-            && !name.starts_with('-')
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
-        "Invalid GitHub repository path in remote URL"
-    );
-    Ok(format!("{owner}/{name}"))
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    validate_repository(path).context("Invalid repository in the GitHub remote URL")?;
+    Ok(path.to_owned())
 }
 
 fn safe_remote(name: &str) -> bool {

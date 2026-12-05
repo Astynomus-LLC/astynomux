@@ -203,9 +203,15 @@ async fn addressed_shell_controls_and_reattachment_survive_focus_and_view_change
     )?;
     let mut daemon = case.start(Some(&case.config())).await?;
     let client = DaemonClient::new(case.socket());
-    let shell = client.create("desktop".into(), 81, 12, true).await?;
+    let policy = client.set_native_ui(true).await?;
+    let shell = client
+        .create("desktop".into(), 81, 12, policy.shell_tsp)
+        .await?;
     let (id, left) = (shell.id, shell.pane);
-    let right = client.split(id, left, Axis::Horizontal, false).await?.pane;
+    let right = client
+        .split(id, left, Axis::Horizontal, policy.shell_tsp)
+        .await?
+        .pane;
     let (mut rx, viewer) = terminal(&client, id, left);
     shows(&mut rx, |g| (g.cols, g.rows) == (40, 12)).await?;
     // Target the nonfocused half of an odd-width canvas. Resizing the
@@ -218,13 +224,20 @@ async fn addressed_shell_controls_and_reattachment_survive_focus_and_view_change
         (101, 12, right)
     );
     assert!(details.panes.iter().all(|p| p.metadata.default_shell));
-    assert_eq!(
+    assert!(
         details
             .panes
             .iter()
-            .map(|p| p.metadata.tsp)
-            .collect::<Vec<_>>(),
-        [true, false]
+            .all(|p| !p.metadata.tsp && p.foreground.is_none())
+    );
+    // A stale Return to shell or key cannot become a destructive pane close
+    // or ordinary shell input. The marker below still reaches the same shell.
+    assert!(client.close_foreground(id, left, 1).await.is_err());
+    assert!(
+        client
+            .foreground_input(id, left, 1, Input::Key { key: Key::Enter })
+            .await
+            .is_err()
     );
     // The sandbox starts /bin/sh or cmd.exe; the output row, unlike a
     // command echo, contains only the marker.
@@ -254,6 +267,7 @@ async fn addressed_shell_controls_and_reattachment_survive_focus_and_view_change
     // without replaying shell input, and is still pinned to the left shell.
     let (mut rx, viewer) = terminal(&client, id, left);
     shows(&mut rx, has_marker).await?;
+    // An explicit TSP request remains independent of desktop launch policy.
     let bottom = client.split(id, left, Axis::Vertical, true).await?.pane;
     let details = client.inspect(id).await?;
     assert!(

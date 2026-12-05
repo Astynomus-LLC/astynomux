@@ -1,8 +1,11 @@
 use super::*;
-use astynomux_client::{AgentEvent, AgentState::*, Confidence, PaneLaunch, SessionInfo};
+use astynomux_client::{
+    AgentEvent, AgentState::*, Confidence, PaneLaunch, SessionInfo, Settlement, SettlementUndo,
+};
 
 fn snapshot(ids: &[u64]) -> SessionSnapshot {
     SessionSnapshot {
+        desktop_policy: None,
         sessions: ids
             .iter()
             .map(|&id| SessionInfo {
@@ -11,6 +14,7 @@ fn snapshot(ids: &[u64]) -> SessionSnapshot {
                 name: format!("session-{id}"),
                 running: Some(true),
                 worktree: None,
+                settlement: Settlement::default(),
             })
             .collect(),
         agents: Arc::default(),
@@ -144,19 +148,22 @@ fn counts_distinguish_quiet_agents_from_unclassified_terminals() {
     launch(&mut s, 9, 11, "/", 4, true);
     assert_eq!(agent_counts(&s).panes, 3);
     assert_eq!(agent_counts(&s).idle_sessions, 0); // quiet split of an observed session
-    assert_eq!(unreported_count(&entries(&s)), 1);
+    assert_eq!(Groups::from_rows(&entries(&s)).count(Group::Unreported), 1);
     Arc::make_mut(&mut s.agents).remove(&(7, 8));
     assert_eq!(agent_counts(&s).panes, 2);
-    assert_eq!(unreported_count(&entries(&s)), 2);
+    assert_eq!(Groups::from_rows(&entries(&s)).count(Group::Unreported), 2);
     s.sessions = Arc::from(&s.sessions[1..]);
     assert_eq!(agent_counts(&s).panes, 0);
-    assert_eq!(unreported_count(&entries(&s)), 2);
+    assert_eq!(Groups::from_rows(&entries(&s)).count(Group::Unreported), 2);
     launch(&mut s, 7, 8, "/", 5, true);
     launch(&mut s, 7, 9, "/", 6, true);
     let counts = agent_counts(&s);
     assert_eq!(counts.panes, 2);
     assert_eq!(counts.idle_sessions, 1); // the two quiet agents share one row
-    assert_eq!(unreported_count(&entries(&s)) - counts.idle_sessions, 1);
+    assert_eq!(
+        Groups::from_rows(&entries(&s)).count(Group::Unreported) - counts.idle_sessions,
+        1
+    );
 }
 
 #[test]
@@ -191,4 +198,77 @@ fn clearing_or_retargeting_a_row_drops_the_old_event_age() {
     assert_eq!(timestamp(&s), Some(500));
     Arc::make_mut(&mut s.sessions)[0].pane = 4;
     assert_eq!(timestamp(&s), None);
+}
+
+#[test]
+fn settling_excludes_old_attention_and_spaces_and_waking_restores_active_order() {
+    let mut s = snapshot(&[11, 21, 31, 41, 51, 61]);
+    launch(&mut s, 11, 12, "/shared", 1, true);
+    launch(&mut s, 21, 22, "/shared", 2, true);
+    observe(&mut s, 11, 12, WaitingForInput, "pi");
+    observe(&mut s, 31, 32, WaitingForInput, "pi");
+    observe(&mut s, 41, 42, Working, "codex");
+    observe(&mut s, 51, 52, Done, "codex");
+    let sessions = Arc::make_mut(&mut s.sessions);
+    sessions[0].settlement.settled_at_ms = Some(20);
+    sessions[3].settlement.pinned = true;
+    sessions[4].settlement.reactivated_at_ms = Some(12);
+    sessions[5].settlement.settled_at_ms = Some(30);
+
+    let ids = |slice: &[Entry]| slice.iter().map(|r| r.session).collect::<Vec<_>>();
+    let rows = entries(&s);
+    let groups = Groups::from_rows(&rows);
+    let (active, settled) = rows.split_at(groups.active_len());
+    assert_eq!(ids(active), [41, 51, 31, 21]);
+    assert_eq!(ids(settled), [61, 11]);
+    assert_eq!(groups.count(Group::Pinned), 1);
+    assert_eq!(groups.count(Group::Waiting), 1);
+    assert_eq!(agent_counts(&s).panes, 4);
+    assert_eq!(
+        Spaces::from_snapshot(&s).representative(0, Some(11)),
+        (1, false)
+    );
+
+    let sessions = Arc::make_mut(&mut s.sessions);
+    sessions[0].settlement = Settlement {
+        reactivated_at_ms: Some(35),
+        ..Default::default()
+    };
+    sessions[3].settlement = Settlement {
+        settled_at_ms: Some(40),
+        ..Default::default()
+    };
+    let rows = entries(&s);
+    let groups = Groups::from_rows(&rows);
+    let (active, settled) = rows.split_at(groups.active_len());
+    assert_eq!(ids(active), [11, 51, 31, 21]);
+    assert_eq!(ids(settled), [41, 61]);
+    assert_eq!(groups.count(Group::Pinned), 0);
+    assert_eq!(
+        Spaces::from_snapshot(&s).representative(0, Some(11)),
+        (0, true)
+    );
+}
+
+#[test]
+fn undo_uses_the_roster_token_and_its_absolute_deadline_in_either_section() {
+    let mut state = Settlement {
+        settled_at_ms: Some(1_000),
+        undo: Some(SettlementUndo {
+            token: 7,
+            expires_at_ms: 6_000,
+        }),
+        ..Default::default()
+    };
+    let offer = settlement::unexpired_undo;
+    assert_eq!(offer(state, 5_999).map(|undo| undo.token), Some(7));
+    assert_eq!(offer(state, 6_000), None);
+    state.settled_at_ms = None;
+    state.reactivated_at_ms = Some(5_999);
+    state.undo = Some(SettlementUndo {
+        token: 8,
+        expires_at_ms: 10_999,
+    });
+    assert_eq!(offer(state, 6_000).map(|undo| undo.token), Some(8));
+    assert_eq!(offer(state, 10_999), None);
 }

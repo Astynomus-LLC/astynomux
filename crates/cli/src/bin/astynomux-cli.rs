@@ -29,6 +29,9 @@ Usage: astynomux-cli [--config PATH] COMMAND
   create NAME [--repo PATH] [--adapter SOURCE] [-- PROGRAM ARG ...]
   create-acp NAME (--cwd PATH | --repo PATH) [--adapter claude|codex] [-- PROGRAM ARG ...]
   inspect ID
+  settle ID | unsettle ID
+  link-pr ID OWNER/REPO NUMBER
+  stop-on-settle ID on|off [PANE]
   attach ID [PANE]       (Ctrl-] to detach)
   split ID horizontal|vertical [PANE] [--adapter SOURCE] [-- PROGRAM ARG ...]
   close-pane ID [PANE]
@@ -182,10 +185,14 @@ async fn run() -> Result<()> {
                 bail!("expected a session list from daemon");
             };
             for info in sessions {
-                let state = match info.running {
-                    Some(true) => "running",
-                    Some(false) => "stopped",
-                    None => "unknown",
+                let state = if info.settlement.settled_at_ms.is_some() {
+                    "settled"
+                } else {
+                    match info.running {
+                        Some(true) => "running",
+                        Some(false) => "stopped",
+                        None => "unknown",
+                    }
                 };
                 println!("{}\t{}\t{state}", info.id, info.name);
             }
@@ -282,6 +289,51 @@ async fn run() -> Result<()> {
                 bail!("expected session details from daemon");
             };
             println!("{}", serde_json::to_string_pretty(&session)?);
+        }
+        "settle" | "unsettle" => {
+            let session = session(args.next())?;
+            ensure!(args.next().is_none(), "{USAGE}");
+            control_ok(
+                &socket,
+                &Request::SetSettled {
+                    session,
+                    settled: command == "settle",
+                },
+            )
+            .await?;
+        }
+        "link-pr" => {
+            let session = session(args.next())?;
+            let repository = text(args.next().context(USAGE)?)?;
+            let number = text(args.next().context(USAGE)?)?.parse()?;
+            ensure!(args.next().is_none(), "{USAGE}");
+            control_ok(
+                &socket,
+                &Request::LinkPullRequest {
+                    session,
+                    link: astynomux_core::protocol::PullRequestLink { repository, number },
+                },
+            )
+            .await?;
+        }
+        "stop-on-settle" => {
+            let session = session(args.next())?;
+            let enabled = match text(args.next().context(USAGE)?)?.as_str() {
+                "on" => true,
+                "off" => false,
+                _ => bail!("{USAGE}"),
+            };
+            let pane = pane(args.next())?;
+            ensure!(args.next().is_none(), "{USAGE}");
+            control_ok(
+                &socket,
+                &Request::SetStopOnSettle {
+                    session,
+                    pane,
+                    enabled,
+                },
+            )
+            .await?;
         }
         "split" => {
             let session = session(args.next())?;

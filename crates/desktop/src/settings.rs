@@ -7,14 +7,15 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
-use gpui::{Context, PromptLevel, Window};
 use serde::{Deserialize, Serialize};
 
-use crate::SessionWindow;
+mod dialog;
+pub(super) use dialog::SettingsDialog;
 
 #[derive(Clone)]
 pub(super) struct Appearance {
     pub native_ui: bool,
+    pub shell_tsp: bool,
     pub background: Option<Arc<Path>>,
 }
 
@@ -70,9 +71,10 @@ impl Settings {
         Ok(Self { path, prefs })
     }
 
-    pub fn appearance(&self) -> Appearance {
+    pub fn appearance(&self, shell_tsp: bool) -> Appearance {
         Appearance {
             native_ui: self.prefs.native_ui,
+            shell_tsp,
             // A typed filesystem path, never a GPUI URI or an agent-supplied URL.
             background: self
                 .prefs
@@ -102,61 +104,6 @@ impl Settings {
     }
 }
 
-impl SessionWindow {
-    pub(super) fn show_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_busy {
-            return;
-        }
-        let on = self.settings.prefs.native_ui;
-        let (state, change) = if on {
-            ("on", "Turn off")
-        } else {
-            ("off", "Turn on")
-        };
-        let choice = window.prompt(
-            PromptLevel::Info,
-            &format!("Native agent UI is {state}"),
-            Some("Plain omp: turn off, then open a tab."),
-            &[change, "Cancel"],
-            cx,
-        );
-        self.settings_busy = true;
-        let path = self.settings.path.clone();
-        let io = self.io.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let saved = if choice.await == Ok(0) {
-                Some(
-                    io.spawn_blocking(move || Settings::save_native_ui(path, !on))
-                        .await
-                        .context("desktop settings worker stopped")
-                        .and_then(|r| r),
-                )
-            } else {
-                None
-            };
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.settings_busy = false;
-                match saved {
-                    Some(Ok(settings)) => {
-                        this.settings = settings;
-                        let appearance = this.settings.appearance();
-                        for tab in &this.tabs.open {
-                            tab.view.grid.update(cx, |grid, cx| {
-                                grid.set_appearance(appearance.clone(), window, cx)
-                            });
-                        }
-                        this.error = None;
-                    }
-                    Some(Err(e)) => this.error = Some(format!("Could not change native UI: {e:#}")),
-                    None => {}
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,10 +113,10 @@ mod tests {
         let config = dir.path().join("my.toml");
         fs::write(&config, "scrollback_lines = 0\n").unwrap();
         let settings = Settings::load(Some(&config)).unwrap();
-        assert!(settings.appearance().native_ui && !settings.path.exists());
+        assert!(settings.appearance(false).native_ui && !settings.path.exists());
         fs::write(&settings.path, r#"{"background_image":"art/night.png"}"#).unwrap();
         Settings::save_native_ui(settings.path, false).unwrap();
-        let restored = Settings::load(Some(&config)).unwrap().appearance();
+        let restored = Settings::load(Some(&config)).unwrap().appearance(false);
         assert!(!restored.native_ui);
         assert_eq!(
             restored.background.as_deref(),

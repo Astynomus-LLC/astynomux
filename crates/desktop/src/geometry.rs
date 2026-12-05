@@ -86,6 +86,8 @@ pub(super) fn reveal_offset(
 pub(super) struct Tile {
     pub id: u64,
     pub mode: PaneMode,
+    /// The shell remains a cell-tiled leaf even while an ACP agent is in front.
+    pub launch: Option<u64>,
     pub tsp: bool,
     pub rect: Rect,
     pub title: SharedString,
@@ -116,8 +118,14 @@ impl Sheet {
         for ((id, rect), pane) in rects.into_iter().zip(details.panes) {
             ensure!(id.0 == pane.metadata.id, "unexpected pane in layout order");
             let meta = pane.metadata;
-            let native_agent = meta.adapter.is_some() || meta.mode == PaneMode::Acp;
-            let title = meta.adapter.map_or_else(
+            let launch = pane.foreground.as_ref().map(|f| f.id);
+            let mode = pane.foreground.as_ref().map_or(meta.mode, |f| f.mode);
+            let native_agent = launch.is_some() || meta.adapter.is_some() || mode == PaneMode::Acp;
+            let (harness, cwd) = match pane.foreground {
+                Some(f) => (Some(f.harness), f.cwd),
+                None => (meta.adapter, meta.cwd),
+            };
+            let title = harness.map_or_else(
                 || match meta.command.first() {
                     Some(argv0) => Path::new(argv0)
                         .file_name()
@@ -132,11 +140,16 @@ impl Sheet {
             );
             tiles.push(Tile {
                 id: id.0,
-                mode: meta.mode,
-                tsp: meta.tsp,
+                mode,
+                launch,
+                tsp: if launch.is_some() {
+                    mode == PaneMode::Terminal
+                } else {
+                    meta.tsp
+                },
                 rect,
                 title,
-                cwd: meta.cwd.display().to_string().into(),
+                cwd: cwd.display().to_string().into(),
                 native_agent,
                 state: pane.agent.as_ref().map(|event| event.state),
                 running: pane.running,
@@ -171,7 +184,7 @@ impl Sheet {
 
     /// Protocol 1.5 stdio sessions have exactly one leaf and no cell grid.
     pub fn stdio(&self) -> bool {
-        matches!(self.tiles.as_slice(), [tile] if tile.mode == PaneMode::Acp)
+        matches!(self.tiles.as_slice(), [tile] if tile.mode == PaneMode::Acp && tile.launch.is_none())
     }
 
     pub fn tile(&self, id: u64) -> Option<&Tile> {
@@ -332,6 +345,7 @@ mod tests {
             .map(|(id, rect)| Tile {
                 id: id.0,
                 mode: PaneMode::Terminal,
+                launch: None,
                 tsp: false,
                 rect,
                 title: "sh".into(),
@@ -342,6 +356,38 @@ mod tests {
             })
             .collect();
         Sheet::new(size, layout, tiles, 2)
+    }
+
+    #[test]
+    fn inspect_foreground_changes_the_surface_without_losing_cell_geometry() {
+        use serde_json::{Value, json};
+        let inspect = |foreground: Value| {
+            Sheet::from_inspect(
+                serde_json::from_value(json!({
+                    "id": 1, "name": "work", "pane": 2, "created_at_ms": 0,
+                    "cols": 80, "rows": 24, "layout": Layout::new(PaneId(2)),
+                    "panes": [{"id": 2, "command": [], "default_shell": true, "cwd": "/",
+                        "created_at_ms": 0, "running": true, "foreground": foreground}]
+                }))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let base = inspect(Value::Null);
+        let acp = inspect(json!({"id": 7, "mode": "acp", "harness": "codex", "cwd": "/work"}));
+        let omp = inspect(json!({"id": 8, "mode": "terminal", "harness": "omp", "cwd": "/work"}));
+        let again = inspect(json!({"id": 9, "mode": "terminal", "harness": "omp", "cwd": "/work"}));
+        for sheet in [&acp, &omp, &again] {
+            assert!(!sheet.stdio());
+            assert_eq!(sheet.tiles[0].rect, base.tiles[0].rect);
+            assert_eq!(sheet.tiles[0].cwd.as_ref(), "/work");
+            assert!(!sheet.same_view(&base));
+        }
+        assert_eq!(acp.tiles[0].mode, PaneMode::Acp);
+        assert_eq!(acp.tiles[0].title.as_ref(), "codex");
+        assert!(omp.tiles[0].tsp);
+        assert!(!base.tiles[0].tsp);
+        assert!(!omp.same_view(&again));
     }
 
     #[test]

@@ -1,6 +1,9 @@
 //! Presentation only: row order and keyboard navigation over the window's current feed cut.
+mod settlement;
+
 use std::{
     cell::RefCell,
+    cmp::Reverse,
     collections::HashMap,
     path::Path,
     rc::Rc,
@@ -22,6 +25,7 @@ use crate::{
     },
     geometry::sidebar_width,
 };
+use settlement::{SessionDrag, SettlementControls, drop_header};
 
 const MINUTE_MS: u64 = 60_000;
 const HOUR_MS: u64 = 60 * MINUTE_MS;
@@ -33,6 +37,35 @@ struct Entry {
     session: u64,
     pane: u64,
     state: Option<AgentState>,
+    group: Group,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Group {
+    Pinned,
+    Reactivated,
+    Waiting,
+    Reported,
+    Unreported,
+    Settled,
+}
+
+impl Group {
+    fn for_session(settlement: astynomux_client::Settlement, state: Option<AgentState>) -> Self {
+        match (
+            settlement.settled_at_ms,
+            settlement.pinned,
+            settlement.reactivated_at_ms,
+            state,
+        ) {
+            (Some(_), ..) => Self::Settled,
+            (_, true, ..) => Self::Pinned,
+            (_, _, Some(_), _) => Self::Reactivated,
+            (_, _, _, Some(AgentState::WaitingForInput)) => Self::Waiting,
+            (_, _, _, Some(_)) => Self::Reported,
+            _ => Self::Unreported,
+        }
+    }
 }
 
 fn priority(state: Option<AgentState>) -> u8 {
@@ -59,20 +92,47 @@ fn entries(snapshot: &SessionSnapshot) -> Vec<Entry> {
                 .range((session.id, 0)..=(session.id, u64::MAX))
                 .map(|(_, e)| e)
                 .min_by_key(|e| (priority(Some(e.state)), e.pane != session.pane, e.pane));
+            let state = event.map(|e| e.state);
             Entry {
                 index,
                 session: session.id,
                 pane: event.map_or(session.pane, |e| e.pane),
-                state: event.map(|e| e.state),
+                state,
+                group: Group::for_session(session.settlement, state),
             }
         })
         .collect();
-    rows.sort_unstable_by_key(|r| (priority(r.state), r.index));
+    rows.sort_unstable_by_key(|r| {
+        let s = snapshot.sessions[r.index].settlement;
+        let (time, rank) = match r.group {
+            Group::Reactivated => (s.reactivated_at_ms, 0),
+            Group::Settled => (s.settled_at_ms, 0),
+            _ => (None, priority(r.state)),
+        };
+        (r.group, Reverse(time), rank, r.index)
+    });
     rows
 }
 
-fn unreported_count(rows: &[Entry]) -> usize {
-    rows.len() - rows.partition_point(|r| r.state.is_some())
+#[derive(Default, PartialEq, Eq)]
+struct Groups([usize; Group::Settled as usize + 1]);
+
+impl Groups {
+    fn from_rows(rows: &[Entry]) -> Self {
+        let mut groups = Self::default();
+        for row in rows {
+            groups.0[row.group as usize] += 1;
+        }
+        groups
+    }
+
+    fn active_len(&self) -> usize {
+        self.0[..Group::Settled as usize].iter().sum()
+    }
+
+    fn count(&self, group: Group) -> usize {
+        self.0[group as usize]
+    }
 }
 
 #[derive(Default)]
@@ -83,9 +143,13 @@ struct AgentCounts {
 
 // A split session has one sidebar row but may contribute several footer agents.
 // A shell without a classification or adapter belongs to neither agent count.
+// The idle subheading counts only rows in that group, not pinned or recently woken rows.
 fn agent_counts(s: &SessionSnapshot) -> AgentCounts {
     let mut counts = AgentCounts::default();
     for session in s.sessions.iter() {
+        if session.settlement.settled_at_ms.is_some() {
+            continue;
+        }
         let panes = (session.id, 0)..=(session.id, u64::MAX);
         let observed = s.agents.range(panes.clone()).count();
         let quiet = s
@@ -94,7 +158,11 @@ fn agent_counts(s: &SessionSnapshot) -> AgentCounts {
             .filter(|(k, p)| p.configured_agent && !s.agents.contains_key(*k))
             .count();
         counts.panes += observed + quiet;
-        counts.idle_sessions += usize::from(observed == 0 && quiet > 0);
+        counts.idle_sessions += usize::from(
+            observed == 0
+                && quiet > 0
+                && Group::for_session(session.settlement, None) == Group::Unreported,
+        );
     }
     counts
 }
@@ -135,6 +203,9 @@ impl Spaces {
         let mut spaces = Self::default();
         let mut paths = HashMap::new();
         for (index, session) in s.sessions.iter().enumerate() {
+            if session.settlement.settled_at_ms.is_some() {
+                continue;
+            }
             let next = spaces.first.len();
             let group = directory(s, index, session.pane)
                 .map_or(next, |dir| *paths.entry(dir).or_insert(next));
@@ -176,6 +247,13 @@ fn age(timestamp: Option<u64>, now: u64) -> (Option<String>, Option<u64>) {
         format!("{}{suffix}", elapsed / unit)
     };
     (Some(label), now.checked_add(unit - elapsed % unit))
+}
+
+fn now_ms() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|t| u64::try_from(t.as_millis()).ok())
 }
 
 #[derive(Default, Clone)]
@@ -230,14 +308,15 @@ impl Entry {
 
 pub(super) struct Sidebar {
     rows: Rc<Vec<Entry>>,
-    waiting: usize,
-    unreported: usize,
+    groups: Groups,
     counts: AgentCounts,
     spaces: Rc<Spaces>,
     previous_cut: Weak<SessionSnapshot>,
     space_list: ListState,
     clock: AgeClock,
     list: ListState,
+    settled_list: ListState,
+    settlement: SettlementControls,
     focus: FocusHandle,
     cursor: Option<u64>, // session identity survives promotion/demotion
 }
@@ -246,14 +325,15 @@ impl Sidebar {
     pub(super) fn new(focus: FocusHandle) -> Self {
         Self {
             rows: Rc::default(),
-            waiting: 0,
-            unreported: 0,
+            groups: Groups::default(),
             counts: AgentCounts::default(),
             spaces: Rc::default(),
             previous_cut: Weak::new(),
             space_list: ListState::new(0, ListAlignment::Top, ROW),
             clock: AgeClock::default(),
-            list: ListState::new(1, ListAlignment::Top, ROW),
+            list: ListState::new(0, ListAlignment::Top, ROW),
+            settled_list: ListState::new(0, ListAlignment::Top, ROW),
+            settlement: SettlementControls::default(),
             focus,
             cursor: None,
         }
@@ -264,25 +344,34 @@ impl Sidebar {
     }
 
     fn project_rows(&mut self, snapshot: &SessionSnapshot) {
-        let rows = entries(snapshot);
-        let waiting = rows.partition_point(|r| r.state == Some(AgentState::WaitingForInput));
-        let unreported = unreported_count(&rows);
-        // Only a section boundary or count change invalidates measured row heights.
-        if waiting != self.waiting || unreported != self.unreported || rows.len() != self.rows.len()
-        {
-            let top = self.list.logical_scroll_top();
-            self.list.reset(rows.len() + usize::from(unreported == 0));
-            self.list.scroll_to(top);
-        }
-        if self
+        let previous = self
             .cursor
-            .is_some_and(|id| !rows.iter().any(|r| r.session == id))
-        {
-            self.cursor = rows.first().map(|r| r.session);
+            .and_then(|id| self.rows.iter().position(|r| r.session == id));
+        let previous_end = self.groups.active_len();
+        let rows = entries(snapshot);
+        let groups = Groups::from_rows(&rows);
+        // Only a section boundary or count change invalidates measured row heights.
+        if groups.0[..Group::Settled as usize] != self.groups.0[..Group::Settled as usize] {
+            reset_list(&self.list, groups.active_len());
         }
+        if groups.count(Group::Settled) != self.groups.count(Group::Settled) {
+            reset_list(&self.settled_list, groups.count(Group::Settled));
+        }
+        let cursor = self.cursor.and_then(|id| {
+            rows.iter()
+                .position(|r| r.session == id)
+                .or_else(|| (!rows.is_empty()).then_some(0))
+        });
+        self.cursor = cursor.map(|index| rows[index].session);
         self.rows = Rc::new(rows);
-        self.waiting = waiting;
-        self.unreported = unreported;
+        self.groups = groups;
+        // A highlighted row may move to the other list without changing its identity.
+        if let Some(index) = cursor
+            && (previous != Some(index)
+                || (index < previous_end) != (index < self.groups.active_len()))
+        {
+            self.reveal_row(index);
+        }
     }
 
     pub(super) fn project(&mut self, snapshot: &Arc<SessionSnapshot>) {
@@ -293,15 +382,16 @@ impl Sidebar {
         if !same_roster.is_some_and(|s| Arc::ptr_eq(&s.agents, &snapshot.agents)) {
             self.project_rows(snapshot);
         }
+        if same_roster.is_none() {
+            self.settlement.project(&snapshot.sessions);
+        }
         self.counts = agent_counts(snapshot);
         // Agent promotions do not move spaces. Do not rebuild the directory
         // index on the hot event path when the roster and launch cache survived.
         if !same_roster.is_some_and(|s| Arc::ptr_eq(&s.pane_launches, &snapshot.pane_launches)) {
             let spaces = Spaces::from_snapshot(snapshot);
             if spaces.first.len() != self.spaces.first.len() {
-                let top = self.space_list.logical_scroll_top();
-                self.space_list.reset(spaces.first.len());
-                self.space_list.scroll_to(top);
+                reset_list(&self.space_list, spaces.first.len());
             }
             self.spaces = Rc::new(spaces);
         }
@@ -310,14 +400,29 @@ impl Sidebar {
 
     fn highlight(&mut self, index: usize) {
         self.cursor = Some(self.rows[index].session);
-        self.list.scroll_to_reveal_item(index);
+        self.reveal_row(index);
     }
+
+    fn reveal_row(&self, index: usize) {
+        let end = self.groups.active_len();
+        if index < end {
+            self.list.scroll_to_reveal_item(index);
+        } else {
+            self.settled_list.scroll_to_reveal_item(index - end);
+        }
+    }
+}
+
+fn reset_list(list: &ListState, size: usize) {
+    let top = list.logical_scroll_top();
+    list.reset(size);
+    list.scroll_to(top);
 }
 
 impl SessionWindow {
     fn open_entry(&mut self, row: Entry, window: &mut Window, cx: &mut Context<Self>) {
         // An attention row is a request for input, even in the task view.
-        if row.state == Some(AgentState::WaitingForInput) {
+        if row.group != Group::Settled && row.state == Some(AgentState::WaitingForInput) {
             self.task_open = false;
         }
         self.open_session(row.session, window, cx);
@@ -343,6 +448,11 @@ impl SessionWindow {
     fn sidebar_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let sidebar = &mut self.sidebar;
         if !sidebar.focus.is_focused(window) || event.keystroke.modifiers != Default::default() {
+            return;
+        }
+        if event.keystroke.key == "escape" && sidebar.settlement.close_menu() {
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
         let Some(i) = sidebar
@@ -434,56 +544,59 @@ impl SessionWindow {
         })
         .flex_1()
         .min_h_0();
-        let snapshot = Arc::clone(snapshot);
-        let rows = Rc::clone(&self.sidebar.rows);
-        let waiting = self.sidebar.waiting;
-        let unreported = self.sidebar.unreported;
+        let active_end = self.sidebar.groups.active_len();
+        let settled_count = self.sidebar.groups.count(Group::Settled);
+        let unreported = self.sidebar.groups.count(Group::Unreported);
         let idle = self.sidebar.counts.idle_sessions;
-        let clock = self.sidebar.clock.clone();
         let cursor = self
             .sidebar
             .focus
             .is_focused(window)
             .then_some(self.sidebar.cursor)
             .flatten();
-        let this = cx.weak_entity();
-        let agents = list(self.sidebar.list.clone(), move |index, _, cx| {
-            let mut item = div().w_full().px(SM);
-            if index == rows.len() - unreported {
-                let label = if unreported == idle {
-                    format!("Idle  {idle}")
+        let make_list = |state, settled| {
+            let snapshot = Arc::clone(snapshot);
+            let rows = Rc::clone(&self.sidebar.rows);
+            let clock = self.sidebar.clock.clone();
+            let this = cx.weak_entity();
+            let start = if settled { active_end } else { 0 };
+            list(state, move |offset, _, cx| {
+                let index = start + offset;
+                let row = rows[index];
+                let mut item = div().w_full().px(SM);
+                if !settled && (index == 0 || rows[index - 1].group != row.group) {
+                    let label = match row.group {
+                        Group::Pinned => Some("Pinned".into()),
+                        Group::Waiting => Some("Needs you".into()),
+                        Group::Unreported if unreported == idle => Some(format!("Idle  {idle}")),
+                        Group::Unreported => Some(format!(
+                            "Idle  {idle}  ·  Unclassified  {}",
+                            unreported - idle
+                        )),
+                        _ => None,
+                    };
+                    if let Some(label) = label {
+                        item = item.child(group_label(label, c));
+                    }
+                }
+                let now = now_ms();
+                let timestamp = if settled {
+                    snapshot.sessions[row.index].settlement.settled_at_ms
                 } else {
-                    format!("Idle  {idle}  ·  Unclassified  {}", unreported - idle)
+                    row.timestamp(&snapshot)
                 };
-                item = item.child(group_label(label, c));
-            } else if index == 0 && waiting > 0 {
-                item = item.child(group_label("Needs you", c));
-            } else if index == waiting {
-                item = item.child(group_label("Sessions", c));
-            }
-            let Some(&row) = rows.get(index) else {
-                return item.into_any_element();
-            };
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .ok()
-                .and_then(|t| u64::try_from(t.as_millis()).ok());
-            let (label, next) = now
-                .map(|now| age(row.timestamp(&snapshot), now))
-                .unwrap_or_default();
-            if let Some((next, now)) = next.zip(now) {
-                clock.observe(next, now, &this, cx);
-            }
-            let this = this.clone();
-            item.child(
-                session_row(row, &snapshot, c, active, cursor, label).on_click(move |_, w, cx| {
-                    let _ = this.update(cx, |this, cx| this.open_entry(row, w, cx));
-                }),
-            )
-            .into_any_element()
-        })
-        .flex_1()
-        .min_h_0();
+                let (label, next) = now.map(|now| age(timestamp, now)).unwrap_or_default();
+                if let Some((next, now)) = next.zip(now) {
+                    clock.observe(next, now, &this, cx);
+                }
+                item.child(session_row(row, &snapshot, c, active, cursor, label, &this))
+                    .into_any_element()
+            })
+            .flex_1()
+            .min_h_0()
+        };
+        let active_rows = make_list(self.sidebar.list.clone(), false);
+        let settled_rows = make_list(self.sidebar.settled_list.clone(), true);
         let half = || div().flex_1().min_h_0().flex().flex_col().overflow_hidden();
         rail.child(
             half()
@@ -494,9 +607,28 @@ impl SessionWindow {
             half()
                 .border_t_1()
                 .border_color(rgb(c.edge))
-                .child(section("Agents", c).child(icon(Icon::Clock, c.muted)))
-                .child(agents),
+                .child(drop_header(false, c, cx))
+                .child(active_rows),
         )
+        .child(
+            div()
+                .flex_none()
+                .border_t_1()
+                .border_color(rgb(c.edge))
+                .child(drop_header(true, c, cx))
+                .when(settled_count > 0, |area| {
+                    area.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .h((ROW * settled_count.min(4) as f32)
+                                .min(window.viewport_size().height * 0.2))
+                            .child(settled_rows),
+                    )
+                }),
+        )
+        .children(self.settlement_undo(snapshot, c, cx))
+        .children(self.settlement_menu(snapshot, c, cx))
         .child(
             div()
                 .flex_none()
@@ -621,24 +753,29 @@ fn session_row(
     active: Option<u64>,
     cursor: Option<u64>,
     age: Option<String>,
+    view: &WeakEntity<SessionWindow>,
 ) -> Stateful<Div> {
     let (status, color) = c.activity(row.state);
     let session = &snapshot.sessions[row.index];
     let path = directory(snapshot, row.index, row.pane);
-    let title = match path {
+    let title = gpui::SharedString::from(match path {
         Some(dir) => format!("{} · {}", short_dir(dir), session.name),
         None => session.name.clone(),
-    };
+    });
     let tip = Arc::clone(snapshot);
     let configured = snapshot
         .pane_launches
         .get(&(row.session, row.pane))
         .is_some_and(|p| p.configured_agent);
-    let status = if !configured && row.state.is_none() {
+    let settled = row.group == Group::Settled;
+    let status = if settled {
+        "Settled"
+    } else if !configured && row.state.is_none() {
         "no reported agent state"
     } else {
         status
     };
+    let open = view.clone();
     div()
         .id(("sidebar-session", row.session))
         .h(ROW)
@@ -646,7 +783,7 @@ fn session_row(
         .px(SM)
         .flex()
         .items_center()
-        .gap(SM)
+        .gap(XS)
         .rounded(RADIUS)
         .cursor_pointer()
         .when(active == Some(row.session), |r| r.bg(rgb(c.selected)))
@@ -654,6 +791,18 @@ fn session_row(
             r.border_1().border_color(rgb(c.focus))
         })
         .hover(move |r| r.bg(rgb(c.selected)))
+        .on_click(move |_, w, cx| {
+            let _ = open.update(cx, |this, cx| this.open_entry(row, w, cx));
+        })
+        .on_drag(
+            SessionDrag {
+                session: row.session,
+                settled,
+                name: title.clone(),
+                chrome: c,
+            },
+            |drag, _, _, cx| cx.new(|_| drag.clone()),
+        )
         .tooltip(move |_, cx| {
             let mut text = format!(
                 "{} · {} · {status}",
@@ -692,15 +841,18 @@ fn session_row(
                     .child(age),
             )
         })
-        .child(
-            div()
-                .flex_none()
-                .size(DOT)
-                .rounded_full()
-                .border_1()
-                .border_color(rgb(color))
-                .when(row.state.is_some(), |dot| dot.bg(rgb(color))),
-        )
+        .when(!settled, |r| {
+            r.child(
+                div()
+                    .flex_none()
+                    .size(DOT)
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgb(color))
+                    .when(row.state.is_some(), |dot| dot.bg(rgb(color))),
+            )
+        })
+        .child(settlement::menu_button(row.session, view, c))
 }
 
 #[cfg(test)]

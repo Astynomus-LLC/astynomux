@@ -52,8 +52,16 @@ pub struct PaneLaunch {
     pub configured_agent: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DesktopPolicy {
+    pub enabled: bool,
+    /// Only older daemons need a TSP offer on newly created shell PTYs.
+    pub shell_tsp: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct SessionSnapshot {
+    pub desktop_policy: Option<DesktopPolicy>,
     /// Exactly the last `list` reply, in daemon order. Process liveness is not agent activity.
     pub sessions: Arc<[SessionInfo]>,
     /// Last classified event for every observed pane, regardless of which pane has focus.
@@ -98,6 +106,24 @@ impl DaemonClient {
     /// Incompatible or rejected requests stay unavailable and return an error. Dropping
     /// the last receiver cancels the watch. This never launches or restarts a daemon.
     pub async fn watch(&self, updates: &watch::Sender<SessionView>) -> Result<()> {
+        self.watch_sessions(updates, None).await
+    }
+
+    /// A desktop roster is not ready for input until the current daemon has
+    /// accepted the saved launch preference (or explicitly lacks that request).
+    pub async fn watch_desktop(
+        &self,
+        updates: &watch::Sender<SessionView>,
+        native_ui: watch::Receiver<bool>,
+    ) -> Result<()> {
+        self.watch_sessions(updates, Some(native_ui)).await
+    }
+
+    async fn watch_sessions(
+        &self,
+        updates: &watch::Sender<SessionView>,
+        mut policy: Option<watch::Receiver<bool>>,
+    ) -> Result<()> {
         updates.send_if_modified(|view| {
             if matches!(view, SessionView::Connecting) {
                 return false;
@@ -107,8 +133,15 @@ impl DaemonClient {
         });
         let follow = async {
             loop {
-                match self.follow_connection(updates, RELIST_INTERVAL).await {
-                    Ok(()) => return Ok(()),
+                match self
+                    .follow_connection(updates, RELIST_INTERVAL, policy.as_mut())
+                    .await
+                {
+                    Ok(()) => {
+                        // Preference changed. Re-bootstrap before exposing another ready cut.
+                        updates.send_replace(SessionView::Connecting);
+                        continue;
+                    }
                     Err(error) => {
                         let reason = format!("{error:#}");
                         updates.send_if_modified(|view| {
@@ -137,6 +170,7 @@ impl DaemonClient {
         &self,
         updates: &watch::Sender<SessionView>,
         quiet_relist: Duration,
+        mut policy: Option<&mut watch::Receiver<bool>>,
     ) -> Result<()> {
         // Get names after the agent cut. New classifications during list are
         // already queued on this subscription.
@@ -146,7 +180,14 @@ impl DaemonClient {
             .into_iter()
             .map(|e| ((e.session, e.pane), e))
             .collect();
+        let desktop_policy = if let Some(preference) = policy.as_mut() {
+            let enabled = *preference.borrow_and_update();
+            Some(self.set_native_ui(enabled).await?)
+        } else {
+            None
+        };
         updates.send_replace(SessionView::Ready(Arc::new(SessionSnapshot {
+            desktop_policy,
             sessions: sessions.into(),
             agents: Arc::new(agents),
             pane_labels: Arc::default(),
@@ -208,6 +249,12 @@ impl DaemonClient {
             }
         };
         tokio::select! {
+            change = async {
+                match policy {
+                    Some(preference) => preference.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => change.context("desktop preference channel closed"),
             result = events => result,
             result = topology => result,
             result = self.follow_labels(updates, &discovered, &inspect_cut) => result,

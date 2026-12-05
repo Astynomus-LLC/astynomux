@@ -5,7 +5,7 @@ mod render;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use astynomux_client::DaemonClient;
+use astynomux_client::{DaemonClient, PullRequestLink};
 use gpui::{
     Context, FocusHandle, ListAlignment, ListOffset, ListState, Task, Timer, Window, prelude::*,
 };
@@ -36,6 +36,15 @@ async fn reading<T: Send + 'static>(
         .context("task reader stopped")?
 }
 
+async fn confirm_pull_link(
+    client: DaemonClient,
+    session: u64,
+    link: PullRequestLink,
+) -> Result<PullRequestLink> {
+    client.link_pull_request(session, link.clone()).await?;
+    Ok(link)
+}
+
 pub(super) struct TaskSurface {
     session: u64,
     client: DaemonClient,
@@ -45,6 +54,7 @@ pub(super) struct TaskSurface {
     source: Section<(Checkout, Option<Base>)>,
     diff: Section<Diff>,
     host: Section<Host>,
+    linked_pr: Option<PullRequestLink>,
     files: Vec<FileRow>,
     selected: Option<usize>,
     preferred: Option<String>,
@@ -77,6 +87,7 @@ impl TaskSurface {
             source: None,
             diff: None,
             host: None,
+            linked_pr: None,
             files: Vec::new(),
             selected: None,
             preferred: None,
@@ -192,6 +203,7 @@ impl TaskSurface {
             return;
         };
         let (io, checkout, base) = (self.io.clone(), checkout.clone(), base.clone());
+        let (client, session) = (self.client.clone(), self.session);
         self.host_job = Some(cx.spawn(async move |this, cx| {
             loop {
                 let (repo, base) = (checkout.clone(), base.clone());
@@ -201,14 +213,36 @@ impl TaskSurface {
                 )
                 .await;
                 let available = result.is_ok();
-                if this
-                    .update(cx, |this, cx| {
-                        this.host = Some(result.map_err(|e| format!("{e:#}")));
-                        this.reindex(false, cx);
-                        cx.notify();
-                    })
-                    .is_err()
-                    || !available
+                let Ok(link) = this.update(cx, |this, cx| {
+                    let link = result.as_ref().ok().and_then(|host| {
+                        let Ok(Some(pull)) = &host.pull else {
+                            return None;
+                        };
+                        let already_linked = this.linked_pr.as_ref().is_some_and(|link| {
+                            link.number == pull.number
+                                && link.repository.eq_ignore_ascii_case(&host.repository)
+                        });
+                        (!already_linked).then(|| PullRequestLink {
+                            repository: host.repository.clone(),
+                            number: pull.number,
+                        })
+                    });
+                    this.host = Some(result.map_err(|e| format!("{e:#}")));
+                    this.reindex(false, cx);
+                    cx.notify();
+                    link
+                }) else {
+                    break;
+                };
+                if !available {
+                    break;
+                }
+                if let Some(link) = link
+                    && let Ok(confirmed) =
+                        reading(&io, confirm_pull_link(client.clone(), session, link)).await
+                    && this
+                        .update(cx, |this, _| this.linked_pr = Some(confirmed))
+                        .is_err()
                 {
                     break;
                 }
@@ -228,19 +262,29 @@ impl TaskSurface {
             return;
         }
         let (repo, base, destination) = (checkout.clone(), base.clone(), host.repository.clone());
+        let (client, session) = (self.client.clone(), self.session);
         self.writing = Some("Creating pull request…");
         self.receipt = None;
         self.host_job = None;
-        let job = self
-            .io
-            .spawn(async move { github::create(&repo, &base, &destination).await });
+        let job = self.io.spawn(async move {
+            let (link, url) = github::create(&repo, &base, &destination).await?;
+            let linked = confirm_pull_link(client, session, link).await.ok();
+            Ok::<_, anyhow::Error>((url, linked))
+        });
         cx.spawn(async move |this, cx| {
             let result = job.await.context("PR task stopped").and_then(|r| r);
             let _ = this.update(cx, |this, cx| {
                 this.writing = None;
                 this.receipt = Some(
                     result
-                        .map(|url| format!("Created {url}"))
+                        .map(|(url, linked)| {
+                            if let Some(link) = linked {
+                                this.linked_pr = Some(link);
+                                format!("Created {url}")
+                            } else {
+                                format!("Created {url} · session link not confirmed")
+                            }
+                        })
                         .map_err(|e| format!("{e:#}")),
                 );
                 // A lost reply can follow a successful write. Read the host; never repeat it.

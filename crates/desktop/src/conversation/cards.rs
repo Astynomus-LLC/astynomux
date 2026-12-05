@@ -393,7 +393,7 @@ impl ConversationPane {
                     header = header
                         .child(heading("Permission request", c.muted))
                         .child(label(decision.clone(), c.ink));
-                } else {
+                } else if self.scene.requests.contains(&i) {
                     let generation = self.scene.generation().expect("rendered transcript");
                     let key = request.request_key;
                     header = header
@@ -407,6 +407,10 @@ impl ConversationPane {
                                     this.select_request(generation, key, cx)
                                 })),
                         );
+                } else {
+                    header = header
+                        .child(heading("Permission request", c.muted))
+                        .child(label("Unanswered", c.muted));
                 }
                 outer.child(
                     panel(c).child(header).child(

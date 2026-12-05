@@ -42,6 +42,7 @@ fn session(id: u64, pane: u64, running: bool) -> SessionInfo {
         pane,
         worktree: None,
         running: Some(running),
+        settlement: Default::default(),
     }
 }
 
@@ -53,6 +54,7 @@ async fn list_reply(stream: &mut Stream, sessions: Vec<SessionInfo>) {
 
 fn pane(id: u64, adapter: Option<&str>, executable: Option<&str>) -> PaneInfo {
     PaneInfo {
+        foreground: None,
         metadata: PaneMetadata {
             id,
             mode: Default::default(),
@@ -88,6 +90,7 @@ async fn details_reply(stream: &mut Stream, info: SessionInfo, panes: Vec<PaneIn
         }
     }
     let session = SessionDetails {
+        linked_pull_request: None,
         info,
         created_at_ms: 1,
         cols: 80,
@@ -178,6 +181,59 @@ async fn list_preserves_v1_0_unknown_liveness_and_subscribe_accepts_the_v1_2_cut
             br#"{"version":{"major":1,"minor":2},"type":"subscribed","states":[]}"#));
         assert!(matches!(request, Request::Subscribe));
         assert!(result.unwrap().states.is_empty());
+    }).await;
+}
+
+#[tokio::test]
+async fn desktop_waits_for_policy_on_connect_after_save_and_after_disconnect() {
+    bounded(async {
+        let (_dir, listener, client) = endpoint();
+        let (tx, mut rx) = watch::channel(SessionView::Connecting);
+        let (setting, preference) = watch::channel(true);
+        let worker = tokio::spawn(async move { client.watch_desktop(&tx, preference).await });
+        for (attempt, enabled) in [true, false, false].into_iter().enumerate() {
+            let subscription = bootstrap(&listener, vec![], vec![]).await;
+            let (request, mut policy_socket) = accept(&listener).await;
+            assert!(matches!(request, Request::SetNativeUi { enabled: value } if value == enabled));
+            assert!(!matches!(&*rx.borrow(), SessionView::Ready(_)));
+            write_reply(&mut policy_socket, &Reply::Ok).await.unwrap();
+            rx.wait_for(|v| {
+                matches!(v, SessionView::Ready(cut)
+                if cut.desktop_policy == Some(DesktopPolicy { enabled, shell_tsp: false }))
+            })
+            .await
+            .unwrap();
+            if attempt == 0 {
+                setting.send(false).unwrap();
+                rx.wait_for(|v| matches!(v, SessionView::Connecting))
+                    .await
+                    .unwrap();
+            }
+            drop(subscription);
+            if attempt == 1 {
+                rx.wait_for(|v| matches!(v, SessionView::Unavailable(_)))
+                    .await
+                    .unwrap();
+            }
+        }
+        drop(rx);
+        worker.await.unwrap().unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn only_an_unknown_policy_request_enables_the_legacy_shell_offer() {
+    bounded(async {
+        let (_dir, listener, client) = endpoint();
+        let unknown = br#"{"version":{"major":1,"minor":8},"type":"error","code":"invalid_message","message":"unknown variant `set_native_ui`, expected one of `list`, `create`"}"#;
+        for enabled in [true, false] {
+            let (result, _) = tokio::join!(client.set_native_ui(enabled), answer_line(&listener, unknown));
+            assert_eq!(result.unwrap().shell_tsp, enabled);
+        }
+        let invalid = br#"{"version":{"major":1,"minor":8},"type":"error","code":"invalid_message","message":"missing field `enabled`"}"#;
+        let (result, _) = tokio::join!(client.set_native_ui(true), answer_line(&listener, invalid));
+        assert!(format!("{:#}", result.unwrap_err()).contains("missing field"));
     }).await;
 }
 
@@ -384,7 +440,7 @@ async fn first_classification_discovers_its_session_without_a_roster_tick() {
         let (_dir, listener, client) = endpoint();
         let (tx, mut rx) = watch::channel(SessionView::Connecting);
         // A periodic list cannot satisfy this test within the socket deadline.
-        let feed = client.follow_connection(&tx, Duration::from_secs(3600));
+        let feed = client.follow_connection(&tx, Duration::from_secs(3600), None);
         let peer = async {
             let mut sub = bootstrap(&listener, vec![], vec![]).await;
             assert!(ready(&mut rx).await.sessions.is_empty());

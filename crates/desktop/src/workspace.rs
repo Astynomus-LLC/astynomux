@@ -139,7 +139,7 @@ impl SessionWindow {
                         info.id,
                         client.clone(),
                         self.io.clone(),
-                        self.settings.appearance(),
+                        self.settings.appearance(self.shell_tsp),
                         window,
                         cx,
                     )
@@ -243,7 +243,7 @@ impl SessionWindow {
         self.creating = true;
         self.error = None;
         let client = client.clone();
-        let tsp = self.settings.native_ui();
+        let tsp = self.shell_tsp;
         let task = self
             .io
             .spawn(async move { client.create(name, cols, rows, tsp).await });

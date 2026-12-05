@@ -283,11 +283,11 @@ async fn controls_do_not_consume_a_content_revision_or_survive_a_reconnect() {
         let (mut rx, worker) = watching(client);
         let mut peer = subscription(&listener).await;
         let first = message(12, Role::User, "go");
-        let running = Arc::new(ConversationControls { turn: TurnState::Running { turn_id: 42 }, model: None });
+        let running = Arc::new(ConversationControls { turn: TurnState::Running { turn_id: 42 }, ..Default::default() });
         send(&mut peer, Reply::ConversationSnapshot {
             session: SESSION, pane: PANE, revision: 11, items: vec![first.clone()], controls: Some(running),
         }).await;
-        let interrupted = Arc::new(ConversationControls { turn: TurnState::Interrupted, model: None });
+        let interrupted = Arc::new(ConversationControls { turn: TurnState::Interrupted, permission_keys: Some(Vec::new()), ..Default::default() });
         send(&mut peer, Reply::ConversationControls { session: SESSION, pane: PANE, controls: interrupted.clone() }).await;
         rx.wait_for(|view| matches!(view, ConversationView::Ready(cut) if cut.revision == 11 && cut.controls.as_ref() == Some(&interrupted))).await.unwrap();
         send(&mut peer, update(12, ConversationUpdate::Put { item: message(13, Role::User, "again") })).await;

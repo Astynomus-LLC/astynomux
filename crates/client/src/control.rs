@@ -19,6 +19,60 @@ impl DaemonClient {
         }
     }
 
+    pub async fn set_settled(&self, session: u64, settled: bool) -> Result<()> {
+        self.acknowledged(Request::SetSettled { session, settled })
+            .await
+    }
+
+    pub async fn undo_settlement(&self, session: u64, token: u64) -> Result<()> {
+        self.acknowledged(Request::UndoSettlement { session, token })
+            .await
+    }
+
+    pub async fn set_pinned(&self, session: u64, pinned: bool) -> Result<()> {
+        self.acknowledged(Request::SetPinned { session, pinned })
+            .await
+    }
+
+    pub async fn set_auto_settle_disabled(&self, session: u64, disabled: bool) -> Result<()> {
+        self.acknowledged(Request::SetAutoSettleDisabled { session, disabled })
+            .await
+    }
+
+    pub async fn settling_rules(&self) -> Result<crate::SettlingRules> {
+        match self.control(Request::GetSettlingRules).await? {
+            Reply::SettlingRules { rules } => Ok(rules),
+            _ => bail!("expected settling rules from the daemon"),
+        }
+    }
+
+    pub async fn set_settling_rules(&self, rules: crate::SettlingRules) -> Result<()> {
+        self.acknowledged(Request::SetSettlingRules { rules }).await
+    }
+
+    pub async fn link_pull_request(
+        &self,
+        session: u64,
+        link: crate::PullRequestLink,
+    ) -> Result<()> {
+        self.acknowledged(Request::LinkPullRequest { session, link })
+            .await
+    }
+
+    /// Synchronize future bare launches, without interfering with a running agent.
+    /// Only an explicit unknown-variant rejection identifies a legacy daemon.
+    pub async fn set_native_ui(&self, enabled: bool) -> Result<crate::DesktopPolicy> {
+        let legacy = match self.acknowledged(Request::SetNativeUi { enabled }).await {
+            Ok(()) => false,
+            Err(e) if crate::connection::unknown_native_ui_request(&e) => true,
+            Err(e) => return Err(e.context("set native UI launch policy")),
+        };
+        Ok(crate::DesktopPolicy {
+            enabled,
+            shell_tsp: enabled && legacy,
+        })
+    }
+
     pub async fn inspect(&self, session: u64) -> Result<SessionDetails> {
         match self
             .control(Request::Inspect { session })
@@ -81,6 +135,16 @@ impl DaemonClient {
         }
     }
 
+    pub async fn close_foreground(&self, session: u64, pane: u64, launch: u64) -> Result<()> {
+        self.acknowledged(Request::CloseForeground {
+            session,
+            pane,
+            launch,
+        })
+        .await
+        .context("return to shell")
+    }
+
     pub async fn close_pane(&self, session: u64, pane: u64) -> Result<()> {
         self.acknowledged(Request::ClosePane {
             session,
@@ -102,10 +166,17 @@ impl DaemonClient {
     }
 
     /// Acknowledges a delivered prompt, not completion of the agent's turn.
-    pub async fn prompt(&self, session: u64, pane: u64, text: String) -> Result<()> {
+    pub async fn prompt(
+        &self,
+        session: u64,
+        pane: u64,
+        launch: Option<u64>,
+        text: String,
+    ) -> Result<()> {
         self.acknowledged(Request::Prompt {
             session,
             pane: Some(pane),
+            launch,
             text,
         })
         .await
@@ -140,10 +211,17 @@ impl DaemonClient {
         .context("interrupt turn")
     }
 
-    pub async fn set_model(&self, session: u64, pane: u64, model_id: String) -> Result<()> {
+    pub async fn set_model(
+        &self,
+        session: u64,
+        pane: u64,
+        launch: Option<u64>,
+        model_id: String,
+    ) -> Result<()> {
         self.acknowledged(Request::SetModel {
             session,
             pane: Some(pane),
+            launch,
             model_id,
         })
         .await
@@ -181,6 +259,23 @@ impl DaemonClient {
         })
         .await
         .context("send native gesture")
+    }
+
+    pub async fn foreground_input(
+        &self,
+        session: u64,
+        pane: u64,
+        launch: u64,
+        input: Input,
+    ) -> Result<()> {
+        self.acknowledged(Request::ForegroundInput {
+            session,
+            pane,
+            launch,
+            input,
+        })
+        .await
+        .context("write foreground input")
     }
 
     pub async fn input(&self, session: u64, pane: u64, input: Input) -> Result<()> {
