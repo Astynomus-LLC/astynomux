@@ -4,19 +4,24 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing stable version tag to package
+        type: string
+        required: false
 
 permissions: {}
 
 concurrency:
-  group: release-assets-${{ github.ref }}
+  group: release-assets-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 env:
-  TAG: ${{ github.ref_name }}
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   build:
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' || (github.ref == 'refs/heads/main' && inputs.tag != '')
     outputs:
       commit: ${{ steps.checkout.outputs.commit }}
     permissions:
@@ -41,8 +46,11 @@ jobs:
       LIBGIT2_NO_PKG_CONFIG: '1'
       LIBZ_SYS_STATIC: '1'
     steps:
+      - name: Require a stable version tag
+        run: '[[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          ref: refs/tags/${{ env.TAG }}
           persist-credentials: false
       - id: checkout
         run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -50,7 +58,6 @@ jobs:
         run: |
           rustup default stable
           [[ "$(rustc -vV | sed -n 's/^host: //p')" == "$TARGET" ]]
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
       - name: Install GPUI, GTK and WebKit development libraries
         if: runner.os == 'Linux'
         run: |
@@ -94,7 +101,7 @@ jobs:
           import json, os, pathlib, subprocess, sys
           env = os.environ.copy()
           if os.name == 'nt':
-              env['PATH'] = os.path.join(env['SystemRoot'], 'System32')
+              env['PATH'] = os.path.join(env['SYSTEMROOT'], 'System32')
           def info(binary):
               return json.loads(subprocess.check_output([str(pathlib.Path(binary).resolve()), '--release-info'], env=env, timeout=15))
           desktop, cli, core = map(info, sys.argv[1:])
