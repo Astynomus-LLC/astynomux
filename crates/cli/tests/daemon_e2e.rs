@@ -84,20 +84,30 @@ async fn check_startup(case: Sandbox) -> Result<()> {
         },
     )
     .await?;
-    success(cli().args(["send", id, "echo DEFAULT-SHELL-RAN\r"])).await?;
-    loop {
-        let Some(Reply::Frame { frame }) = read_reply(&mut view).await? else {
-            bail!("default shell view closed before shell output");
-        };
-        // Match the command's own output, not terminal input echo.
-        if frame
-            .screen
-            .iter()
-            .any(|row| row.text() == "DEFAULT-SHELL-RAN")
-        {
-            break;
+    // The PTY can echo typeahead before a login shell prints its first prompt.
+    // Start the output on a fresh row; the input itself must not contain that row.
+    #[cfg(unix)]
+    let command = "printf '\\n%s%s\\n' DEFAULT- SHELL-RAN\r";
+    #[cfg(windows)]
+    let command = "echo.&echo DEFAULT-^SHELL-RAN\r";
+    success(cli().args(["send", id, command])).await?;
+    let mut screen = Vec::new();
+    timeout(DEADLINE, async {
+        loop {
+            let Some(Reply::Frame { frame }) = read_reply(&mut view).await? else {
+                bail!("default shell view closed before shell output");
+            };
+            screen = frame.screen;
+            if screen.iter().any(|row| row.text() == "DEFAULT-SHELL-RAN") {
+                return Ok::<_, anyhow::Error>(());
+            }
         }
-    }
+    })
+    .await
+    .with_context(|| {
+        let rows: Vec<_> = screen.iter().map(Row::text).collect();
+        format!("default shell output missing; last screen: {rows:?}")
+    })??;
     success(cli().args(["kill", id])).await?;
     finish(&mut view, false).await?;
     stop(&mut daemon, &socket).await

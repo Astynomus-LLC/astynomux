@@ -3,7 +3,7 @@ use std::{
     ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, ExitStatus},
     time::Duration,
 };
 
@@ -13,6 +13,10 @@ use astynomux_updates::{Product, ReleaseInfo};
 use tokio::time::{Instant, sleep, timeout_at};
 
 use crate::{DaemonClient, feed::list_connected};
+#[cfg(any(unix, test))]
+use std::process::Stdio;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(unix)]
 const DAEMON: &str = "astynomux-core";
@@ -174,9 +178,7 @@ async fn ensure_running<Fut: Future<Output = Result<Launch>>>(
         .await
         .context("timed out selecting the core executable")??;
     let binary = PathBuf::from(command.get_program());
-    let mut cmd = detach(command);
     let authority = if managed {
-        cmd.stdin(Stdio::piped());
         Some(Authority::mint(config)?)
     } else {
         None
@@ -193,15 +195,7 @@ async fn ensure_running<Fut: Future<Output = Result<Launch>>>(
     std::thread::Builder::new()
         .name("core-wait".into())
         .spawn(move || {
-            let result = (|| -> io::Result<_> {
-                let mut child = cmd.spawn()?;
-                let boot = authority
-                    .map(|id| id.bootstrap(child.stdin.take().expect("piped supervisor stdin")))
-                    .transpose();
-                let status = child.wait();
-                boot?;
-                status
-            })();
+            let result = detached_status(command, authority);
             drop(lease);
             let _ = finished.send(result);
         })
@@ -337,32 +331,43 @@ fn executable(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn detach(mut cmd: Command) -> Command {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: setsid is async-signal-safe; don't allocate or take locks
-        // between fork and exec. A new session has no controlling terminal.
-        unsafe {
-            cmd.pre_exec(|| {
-                rustix::process::setsid()
-                    .map(|_| ())
-                    .map_err(io::Error::from)
-            });
-        }
+#[cfg(unix)]
+fn detached_status(mut cmd: Command, authority: Option<Authority>) -> io::Result<ExitStatus> {
+    use std::os::unix::process::CommandExt;
+    cmd.stdin(if authority.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    // SAFETY: setsid is async-signal-safe. A new session has no controlling terminal.
+    unsafe {
+        cmd.pre_exec(|| {
+            rustix::process::setsid()
+                .map(|_| ())
+                .map_err(io::Error::from)
+        });
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
-        // Phase 1 registers Ctrl-C/Break handlers: keep a console, but make it
-        // hidden (SW_HIDE) and independent of the launcher and its console.
-        cmd.creation_flags(CREATE_NEW_CONSOLE).show_window(0);
-    }
-    cmd
+    let mut child = cmd.spawn()?;
+    let boot = authority
+        .map(|id| id.bootstrap(child.stdin.take().expect("piped supervisor stdin")))
+        .transpose();
+    let status = child.wait();
+    boot?;
+    status
+}
+
+#[cfg(windows)]
+fn detached_status(cmd: Command, authority: Option<Authority>) -> io::Result<ExitStatus> {
+    let (child, input) = windows::spawn(&cmd, authority.is_some())?;
+    let boot = authority
+        .zip(input)
+        .map(|(id, pipe)| id.bootstrap(pipe))
+        .transpose();
+    let status = child.wait();
+    boot?;
+    status
 }
 
 #[cfg(test)]

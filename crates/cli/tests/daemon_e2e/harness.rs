@@ -65,6 +65,9 @@ impl Sandbox {
         }
         cmd.kill_on_drop(true)
             .stdin(Stdio::null())
+            // A no-config CLI must address the sandbox, even from a live pane.
+            .env_remove(astynomux_core::CONTROL_SOCKET_ENV)
+            .env_remove(astynomux_core::SESSION_ENV)
             .env("HOME", self.dir.path())
             .env("USERPROFILE", self.dir.path())
             .env("XDG_CONFIG_HOME", self.path(".config"))

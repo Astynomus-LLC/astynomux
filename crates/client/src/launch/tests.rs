@@ -9,8 +9,6 @@ use tempfile::TempDir;
 use tokio::{io::BufReader, time::timeout};
 
 const LIMIT: Duration = Duration::from_secs(8);
-const ROOT_ENV: &str = "ASTYNOMUX_LAUNCH_FIXTURE_ROOT";
-const MODE_ENV: &str = "ASTYNOMUX_LAUNCH_FIXTURE_MODE";
 const CONFIG: &str = "launch config.toml";
 
 fn unmanaged(command: Command) -> Launch {
@@ -32,12 +30,14 @@ fn sandbox() -> Result<TempDir> {
 
 fn child_fixture(mode: &str, root: &Path) -> Result<Command> {
     let mut cmd = Command::new(env::current_exe()?);
+    // The working directory and exact test name are the entire recipe, just
+    // as the shipped launcher takes only an executable and literal arguments.
     cmd.args([
+        "--ignored",
         "--exact",
-        "launch::tests::cross_process_cold_start_and_reattach",
+        &format!("launch::tests::{mode}_child"),
     ])
-    .env(ROOT_ENV, root)
-    .env(MODE_ENV, mode);
+    .current_dir(root);
     Ok(cmd)
 }
 
@@ -84,14 +84,19 @@ async fn launcher_process(root: &Path) -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "subprocess entrypoint"]
+async fn daemon_child() -> Result<()> {
+    daemon_process(&env::current_dir()?).await
+}
+
+#[tokio::test]
+#[ignore = "subprocess entrypoint"]
+async fn launcher_child() -> Result<()> {
+    launcher_process(&env::current_dir()?).await
+}
+
+#[tokio::test]
 async fn cross_process_cold_start_and_reattach() -> Result<()> {
-    if let Some(root) = env::var_os(ROOT_ENV).map(PathBuf::from) {
-        return match env::var(MODE_ENV)?.as_str() {
-            "daemon" => daemon_process(&root).await,
-            "launcher" => launcher_process(&root).await,
-            mode => bail!("unknown fixture mode: {mode}"),
-        };
-    }
     let temp = sandbox()?;
     let root = temp.path();
     let launcher = || -> Result<_> {
@@ -110,10 +115,13 @@ async fn cross_process_cold_start_and_reattach() -> Result<()> {
     }
     fs::write(root.join("go"), b"")?;
     fs::write(root.join("bind"), b"")?;
+    // A detached descendant must not keep either launcher's output pipes
+    // open: EOF must arrive while the daemon is still serving.
     let (first, second) = timeout(LIMIT, async {
         tokio::join!(first.wait_with_output(), second.wait_with_output())
     })
-    .await?;
+    .await
+    .context("launcher exit or output EOF while detached daemon remained live")?;
     for output in [first?, second?] {
         ensure!(output.status.success(), "contender: {:?}", output);
     }
@@ -236,7 +244,7 @@ fn resolution_uses_the_toml_directory_then_sibling_then_path() -> Result<()> {
     let configured = resolve(&cfg, relative)?.unwrap();
     assert!(!configured.managed());
     let cmd = configured.launch(&cfg).command;
-    assert_eq!(cmd.get_program(), fallback.as_os_str());
+    assert_eq!(Path::new(cmd.get_program()), fallback);
     assert!(
         cmd.get_args()
             .eq([OsStr::new("--config"), config.as_os_str()])
