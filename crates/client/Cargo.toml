@@ -6,8 +6,9 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-astynomux-core = { path = "../core" }
+astynomux-core.workspace = true
 astynomux-relay-protocol = { path = "../relay-protocol", features = ["async-io"] }
+astynomux-updates = { path = "../updates" }
 bytes = "1"
 getrandom = "0.4"
 hex = "0.4"
@@ -32,3 +33,8 @@ rustix = { version = "1", features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
+
+[[test]]
+name = "managed_restart"
+path = "src/launch/managed_restart.rs"
+harness = false

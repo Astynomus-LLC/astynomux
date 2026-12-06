@@ -15,7 +15,7 @@ cargo build --locked
 ./target/debug/astynomux
 ```
 
-On Windows, run `target\debug\astynomux.exe`. The desktop starts the local daemon if needed. Click **+** for a shell, or create a session from another terminal to work on a separate branch:
+On Windows, run `target\debug\astynomux.exe`. The default build produces the desktop, CLI, and the matching headless daemon from the [pinned core release](https://github.com/Astynomus-LLC/astynomux-core/releases/tag/v0.1.0). Keep the binaries together. The desktop starts the local daemon if needed. Click **+** for a shell, or create a session from another terminal to work on a separate branch:
 
 ```sh
 ./target/debug/astynomux-cli create review --repo .
@@ -36,5 +36,11 @@ Select **review** in the sidebar. Run your agent in the pane, then open **Change
 - **Reach another machine:** [Direct SSH](docs/desktop.md#direct-ssh) or [end-to-end encrypted relay](docs/desktop.md#relay)
 - **Connect agent status:** [Claude Code and Codex](docs/claude-codex.md) · [Pi, oh-my-pi and OpenCode](docs/pi-opencode.md)
 - **Customize the desktop:** [Layouts and mods](docs/window-layouts.md) · [Session Pulse: jump to the next waiting agent](docs/plugin-api-v1.md#session-pulse) · [Plugin API](docs/plugin-api-v1.md)
-- **Build a client:** [Headless daemon](crates/core/README.md) · [Socket protocol](PROTOCOL.md) · [Checkpoint and recovery](PERSISTENCE.md)
+- **Build a client:** [Headless daemon](https://github.com/Astynomus-LLC/astynomux-core) · [Socket protocol](PROTOCOL.md) · [Checkpoint and recovery](PERSISTENCE.md)
 - **Build a relay transport:** [Shared frame and endpoint protocol](docs/relay-protocol.md) · [What the forwarder sees](docs/relay-metadata.md)
+
+## Releasing the desktop and core
+
+- **Core fix:** develop and test it in `Astynomus-LLC/astynomux-core`. Set the core package version, push the matching `vX.Y.Z` tag, and publish the draft after all native assets are built and verified. A compatible core-only release does not require a desktop release.
+- **Adopt a core release:** update the exact core `version` and Git `tag` in this workspace's `Cargo.toml`, refresh `Cargo.lock`, and test the desktop, CLI and bundled daemon together. Do not move a published tag or copy daemon sources into this repository.
+- **Desktop release:** set the desktop workspace version independently, tag it, and publish the completed desktop draft. Its archive contains the desktop, CLI and daemon built from the lockfile. The [relay](https://github.com/Astynomus-LLC/astynomux-relay) has a separate release cycle.

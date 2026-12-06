@@ -31,7 +31,10 @@ pub use astynomux_core::{
 pub use connection::{DaemonClient, RecoveryStatus, WatchView};
 pub use conversation_stream::{ConversationCut, ConversationView};
 pub use feed::*;
-pub use launch::ensure_daemon;
+pub use launch::{
+    CoreManagement, GracefulStopTimedOut, LocalCoreStatus, RestartMode, bundled_core_version,
+    ensure_daemon, inspect_local_core, next_core_release, restart_local_core,
+};
 pub use pane::{Grid, PaneView};
 pub use relay::{PreparedRotation, RelayHost, connect_relay, prepare_rotation, serve_relay};
 pub use ssh::{SshChallenge, SshConnection, SshHost, connect_ssh};

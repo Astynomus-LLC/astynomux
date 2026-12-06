@@ -98,7 +98,7 @@ fn launch_relay(node: &Node, port: u16) -> Result<Child> {
 #[tokio::test]
 #[ignore = "requires shipping astynomux-relay binary and OpenSSH fixture tools"]
 async fn same_host_and_reattach_after_relay_restart() -> Result<()> {
-    let peer = build_core_target("--test", "acp_e2e")?;
+    let peer = acp::fixture()?;
     let host = Remote::start("Relay integration", Auth::Key).await?;
     let node = &host.node;
     let addr = TcpListener::bind("127.0.0.1:0")?.local_addr()?;

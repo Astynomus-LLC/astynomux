@@ -2,7 +2,7 @@
 
 **Decision (2026-12-05):** Run one TLS 1.3 session **between the endpoints**, not two TLS sessions terminating at the relay. Use rustls 0.23.47 with its AWS-LC provider, `X25519MLKEM768` as the only key-exchange group, and pinned ML-DSA-65 raw public keys for **both** endpoints. TLS records are the forwarder's frames. The forwarder needs neither identity keys nor traffic secrets.
 
-**Scope and authority:** This checkout has no `docs/phase0-spec.md`. Its local, gitignored `proof/phase0-spec.md` still lists §7 item 3 as open. The Phase 5.1 brief supplies the binding X25519 + ML-KEM and ML-DSA requirements. This decision does not change the earlier spec, connect a daemon, or introduce pairing or key management. The [existing daemon protocol](../PROTOCOL.md#endpoint-framing-and-versions) is LF-delimited JSON, with requests capped at 1 MiB before LF and potentially larger replies. Neither its grammar nor its limits define a TLS record: the library carries a byte stream and does not inspect it.
+**Scope and authority:** This checkout has no `docs/phase0-spec.md`. Its local, gitignored `proof/phase0-spec.md` still lists §7 item 3 as open. The Phase 5.1 brief supplies the binding X25519 + ML-KEM and ML-DSA requirements. This decision does not change the earlier spec, connect a daemon, or introduce pairing or key management. The [existing daemon protocol](https://github.com/Astynomus-LLC/astynomux-core/blob/v0.1.0/PROTOCOL.md#endpoint-framing-and-versions) is LF-delimited JSON, with requests capped at 1 MiB before LF and potentially larger replies. Neither its grammar nor its limits define a TLS record: the library carries a byte stream and does not inspect it.
 
 ## What the two Rust stacks actually provide
 

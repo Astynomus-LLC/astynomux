@@ -49,4 +49,4 @@ task = "Check that today's ledger balances. Report the totals."
 repo = "../accounts"
 ```
 
-Each occurrence gets a new session, worktree and branch. `astynomux-cli schedules` lists loaded declarations. Missed runs are logged, not replayed. The built-in launch prefixes are `claude -p --`, `codex exec --`, `omp -p --` (`pi`) and `opencode run --`; the daemon appends the task as one literal argument. Install and configure the harness separately. See the [schedule contract](../PROTOCOL.md#schedule-v1).
+Each occurrence gets a new session, worktree and branch. `astynomux-cli schedules` lists loaded declarations. Missed runs are logged, not replayed. The built-in launch prefixes are `claude -p --`, `codex exec --`, `omp -p --` (`pi`) and `opencode run --`; the daemon appends the task as one literal argument. Install and configure the harness separately. See the [schedule contract](https://github.com/Astynomus-LLC/astynomux-core/blob/v0.1.0/PROTOCOL.md#schedule-v1).

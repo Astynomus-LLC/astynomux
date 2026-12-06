@@ -13,6 +13,7 @@ mod pane;
 mod plugin_ui;
 mod preview;
 mod preview_url;
+mod relaunch;
 mod settings;
 mod sidebar;
 mod tabs;
@@ -43,7 +44,8 @@ use tokio::{
     sync::{oneshot, watch},
 };
 
-const USAGE: &str = "Usage: astynomux [--config PATH] [check FILE]";
+const USAGE: &str =
+    "Usage: astynomux [--config PATH] [check FILE | --version | --release-info | --bundled]";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 actions!(
@@ -334,6 +336,11 @@ fn main() -> Result<()> {
     } else {
         None
     };
+    let handoff = args.next_if(|arg| arg == relaunch::WAIT).is_some();
+    if handoff {
+        ensure!(args.peek().is_none(), USAGE);
+        relaunch::wait_for_exit()?;
+    }
     // Keep Explorer launches console-free, but let the GUI-subsystem binary
     // report check results to its invoking console (or inherited pipes).
     #[cfg(windows)]
@@ -341,8 +348,28 @@ fn main() -> Result<()> {
         use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
         let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     }
+    let bundled = args.next_if(|arg| arg == "--bundled").is_some();
+    ensure!(!bundled || args.peek().is_none(), USAGE);
     match args.next().as_deref() {
         None => (),
+        Some(flag) if flag == "--release-info" || flag == "--version" => {
+            ensure!(args.next().is_none(), USAGE);
+            if flag == "--version" {
+                println!("astynomux {}", env!("CARGO_PKG_VERSION"));
+            } else {
+                let protocol = astynomux_core::protocol::VERSION;
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "protocol_major": protocol.major,
+                        "protocol_minor": protocol.minor,
+                        "bundled_core_version": astynomux_core::RELEASE_VERSION,
+                    })
+                );
+            }
+            return Ok(());
+        }
         Some(cmd) if cmd == "check" => {
             let path = PathBuf::from(args.next().context(USAGE)?);
             ensure!(args.next().is_none(), USAGE);
@@ -356,6 +383,22 @@ fn main() -> Result<()> {
             return Ok(());
         }
         _ => bail!(USAGE),
+    }
+    let mut launch_error = None;
+    if !bundled && !handoff {
+        let file = settings::Settings::config_file(config.as_deref())?;
+        match relaunch::redirect(
+            file.parent().context("Missing config directory")?,
+            config.as_deref(),
+        ) {
+            Ok(true) => return Ok(()),
+            Ok(false) => (),
+            Err(e) => {
+                launch_error = Some(format!(
+                    "Using this desktop instead of the selected update: {e:#}"
+                ))
+            }
+        }
     }
     let settings = settings::Settings::load(config.as_deref())?;
     let frame = frame::Store::new(settings::Settings::config_file(config.as_deref())?);
@@ -393,7 +436,7 @@ fn main() -> Result<()> {
             if let Err(error) = cx.open_window(options, move |window, cx| {
                 frame.attach(placement, window, cx);
                 cx.new(|cx| {
-                    SessionWindow::connect_host(
+                    let mut view = SessionWindow::connect_host(
                         hosts::HostScope {
                             config,
                             ..Default::default()
@@ -402,7 +445,9 @@ fn main() -> Result<()> {
                         settings,
                         window,
                         cx,
-                    )
+                    );
+                    view.error = launch_error;
+                    view
                 })
             }) {
                 eprintln!("Cannot open the Astynomux window: {error:#}");

@@ -17,6 +17,8 @@ use crate::{
 use super::{Settings, appearance::AppearanceEditor};
 use crate::browser::Device;
 
+mod updates;
+
 const MAX_DAYS: u32 = 3650;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -26,6 +28,7 @@ enum Section {
     Appearance,
     Plugins,
     Settling,
+    Updates,
 }
 
 pub(crate) struct SettingsDialog {
@@ -38,6 +41,7 @@ pub(crate) struct SettingsDialog {
     _contain_focus: gpui::Subscription,
     _load: Option<Task<()>>,
     settling: SettlingEditor,
+    updates: updates::Updates,
     pub(crate) saving: bool,
     pub(crate) feedback: Option<Result<&'static str, String>>,
 }
@@ -141,6 +145,7 @@ impl SessionWindow {
             _contain_focus: contain_focus,
             _load: None,
             settling: SettlingEditor::NotLoaded,
+            updates: Default::default(),
             saving: false,
             feedback: None,
         });
@@ -151,6 +156,11 @@ impl SessionWindow {
     pub(crate) fn show_hosts(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.show_settings(w, cx);
         self.select_section(Section::Hosts, w, cx);
+    }
+
+    pub(crate) fn show_updates(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.show_settings(w, cx);
+        self.select_section(Section::Updates, w, cx);
     }
 
     pub(crate) fn focus_settings(&self, window: &mut Window) {
@@ -410,6 +420,9 @@ impl SessionWindow {
             {
                 self.load_settling_rules(w, cx);
             }
+            if section == Section::Updates {
+                self.load_update_inventory(cx);
+            }
             if leaving_plugins {
                 self.close_gallery();
             }
@@ -427,6 +440,7 @@ impl SessionWindow {
             (Section::Appearance, "Appearance"),
             (Section::Plugins, "Plugins"),
             (Section::Settling, "Settling"),
+            (Section::Updates, "Updates"),
         ] {
             if section == Section::Plugins && self.plugins.service.is_none() {
                 continue;
@@ -470,6 +484,7 @@ impl SessionWindow {
             Section::Hosts => self.host_page(dialog, c, cx),
             Section::Appearance => self.render_appearance(c, cx),
             Section::Plugins => self.plugin_page(cx),
+            Section::Updates => self.updates_page(dialog, c, cx),
             Section::Settling => div()
                 .flex()
                 .flex_col()

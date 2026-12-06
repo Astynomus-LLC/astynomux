@@ -1,0 +1,27 @@
+[package]
+name = "astynomux-updates"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+astynomux-core.workspace = true
+flate2 = "1"
+hex = "0.4"
+object = { version = "0.40", default-features = false, features = ["std", "read_core", "elf", "macho", "pe"] }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
+tempfile = "3"
+ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+url = "2"
+zip = { version = "4.6", default-features = false, features = ["deflate-flate2"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

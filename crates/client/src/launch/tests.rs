@@ -13,6 +13,14 @@ const ROOT_ENV: &str = "ASTYNOMUX_LAUNCH_FIXTURE_ROOT";
 const MODE_ENV: &str = "ASTYNOMUX_LAUNCH_FIXTURE_MODE";
 const CONFIG: &str = "launch config.toml";
 
+fn unmanaged(command: Command) -> Launch {
+    Launch {
+        command,
+        managed: false,
+        rollback: None,
+    }
+}
+
 fn sandbox() -> Result<TempDir> {
     let root = crate::socket_test_dir()?;
     fs::write(
@@ -66,11 +74,11 @@ async fn launcher_process(root: &Path) -> Result<()> {
     let config = Config::load(Some(&root.join(CONFIG)))?;
     fs::write(root.join(format!("waiting-{}", std::process::id())), b"")?;
     published(&root.join("go")).await?;
-    ensure_running(&config, Instant::now() + LIMIT, || {
+    ensure_running(&config, Instant::now() + LIMIT, || async {
         // Count attempts, not just successful binds: the daemon itself also
         // rejects duplicates, which would otherwise hide a launcher bug.
         fs::write(root.join(format!("attempt-{}", std::process::id())), b"")?;
-        child_fixture("daemon", root)
+        child_fixture("daemon", root).map(unmanaged)
     })
     .await
 }
@@ -111,6 +119,27 @@ async fn cross_process_cold_start_and_reattach() -> Result<()> {
     }
     let reopened = ensure_daemon(Some(&root.join(CONFIG)), LIMIT).await?;
     assert!(reopened.list().await?.is_empty());
+    // An explicit override, then a manually owned socket with a stale launch
+    // record: neither may be stopped, even if the release is exactly ours.
+    let cfg = root.join(CONFIG);
+    let explicit = inspect_local_core(Some(&cfg)).await?;
+    assert_eq!(explicit.management, CoreManagement::Unmanaged);
+    fs::write(&cfg, "data_dir = 'private'\nsocket_path = 'private/sock'\n")?;
+    Authority::mint(&Config::load(Some(&cfg))?)?;
+    let manual = inspect_local_core(Some(&cfg)).await?;
+    assert_eq!(
+        manual.release.as_deref(),
+        Some(astynomux_core::RELEASE_VERSION)
+    );
+    assert_eq!(manual.management, CoreManagement::Unmanaged);
+    for mode in [RestartMode::Graceful, RestartMode::Force] {
+        assert!(
+            restart_local_core(Some(&cfg), &manual, astynomux_core::RELEASE_VERSION, mode)
+                .await
+                .is_err()
+        );
+    }
+    assert!(reopened.list().await?.is_empty());
     fs::write(root.join("stop"), b"")?;
     published(&root.join("done")).await?;
     for prefix in ["attempt-", "start-"] {
@@ -131,14 +160,16 @@ async fn timed_out_start_is_not_killed_or_duplicated() -> Result<()> {
     let temp = sandbox()?;
     let root = temp.path();
     let config = Config::load(Some(&root.join(CONFIG)))?;
-    let error = ensure_running(&config, Instant::now() + Duration::from_millis(300), || {
-        child_fixture("daemon", root)
-    })
+    let error = ensure_running(
+        &config,
+        Instant::now() + Duration::from_millis(300),
+        || async { child_fixture("daemon", root).map(unmanaged) },
+    )
     .await
     .unwrap_err();
     assert!(format!("{error:#}").contains("timed out"), "{error:#}");
     fs::write(root.join("bind"), b"")?;
-    ensure_running(&config, Instant::now() + LIMIT, || {
+    ensure_running(&config, Instant::now() + LIMIT, || async {
         bail!("unexpected second spawn")
     })
     .await?;
@@ -152,8 +183,12 @@ async fn child_exit_is_reported_before_the_deadline() -> Result<()> {
     let path = temp.path().join(CONFIG);
     let config = Config::load(Some(&path))?;
     // libtest rejects --config: a real process that exits without binding.
-    let error = ensure_running(&config, Instant::now() + LIMIT, || {
-        daemon_command(Some(env::current_exe()?), Some(&path))
+    let error = ensure_running(&config, Instant::now() + LIMIT, || async {
+        Ok(unmanaged({
+            let mut c = Command::new(env::current_exe()?);
+            c.arg("--config").arg(&path);
+            c
+        }))
     })
     .await
     .unwrap_err();
@@ -181,15 +216,26 @@ fn resolution_uses_the_toml_directory_then_sibling_then_path() -> Result<()> {
     let installed = format!("astynomux-core{suffix}");
     let sibling = root.join(&installed);
     let fallback = path_bin.join(&installed);
+    let cfg = Config::load(Some(&root.join(CONFIG)))?;
     install(&fallback)?;
-    assert_eq!(discover(&app, Some(path_bin.as_os_str()))?, fallback);
+    assert_eq!(
+        discover(&cfg, &app, Some(path_bin.as_os_str()))?,
+        Some(Binary {
+            path: fallback.clone(),
+            source: Source::Path
+        })
+    );
     install(&sibling)?;
-    assert_eq!(discover(&app, Some(path_bin.as_os_str()))?, sibling);
+    // A present but corrupt sibling is not a reason to silently use PATH.
+    let bad = discover(&cfg, &app, Some(path_bin.as_os_str())).unwrap_err();
+    assert!(format!("{bad:#}").contains(&sibling.display().to_string()));
     let config = root.join(CONFIG);
     let text = format!("daemon_binary = 'tools/{installed}'\ndata_dir = 'private'\n");
     fs::write(&config, &text)?;
     let (_, relative) = Config::load_for_launch(Some(&config))?;
-    let cmd = daemon_command(relative, Some(&config))?;
+    let configured = resolve(&cfg, relative)?.unwrap();
+    assert!(!configured.managed());
+    let cmd = configured.launch(&cfg).command;
     assert_eq!(cmd.get_program(), fallback.as_os_str());
     assert!(
         cmd.get_args()
@@ -201,9 +247,9 @@ fn resolution_uses_the_toml_directory_then_sibling_then_path() -> Result<()> {
     )?;
     let (_, absolute) = Config::load_for_launch(Some(&config))?;
     assert_eq!(absolute.as_deref(), Some(fallback.as_path()));
-    assert_eq!(daemon_command(absolute, None)?.get_args().len(), 0);
+    assert_eq!(resolve(&cfg, absolute)?.unwrap().source, Source::Configured);
     let invalid = root.join("missing.exe");
-    let err = daemon_command(Some(invalid.clone()), None).unwrap_err();
+    let err = resolve(&cfg, Some(invalid.clone())).unwrap_err();
     assert!(format!("{err:#}").contains(&*invalid.display().to_string()));
     Ok(())
 }
@@ -221,7 +267,7 @@ async fn existing_store_owner_is_given_time_to_publish_its_socket() -> Result<()
     lease.try_lock()?;
     // Start polling before publishing the endpoint: without the lease check
     // the first poll would immediately invoke the failing spawn callback.
-    let pending = ensure_running(&config, Instant::now() + LIMIT, || {
+    let pending = ensure_running(&config, Instant::now() + LIMIT, || async {
         bail!("spawn during restore")
     });
     tokio::pin!(pending);
@@ -251,9 +297,9 @@ async fn unresponsive_or_incompatible_peer_is_never_replaced() -> Result<()> {
     let listener = Listener::bind(&config.socket_path)?;
     let deadline = Instant::now() + Duration::from_millis(200);
     let (result, accepted) = tokio::join!(
-        ensure_running(&config, deadline, || panic!(
-            "spawned on an occupied socket"
-        )),
+        ensure_running(&config, deadline, || async {
+            panic!("spawned on an occupied socket")
+        }),
         timeout(LIMIT, listener.accept()),
     );
     // Keep the accepted peer open but silent until the caller times out.
@@ -271,9 +317,9 @@ async fn unresponsive_or_incompatible_peer_is_never_replaced() -> Result<()> {
     };
     let (reply, result) = tokio::join!(
         serve,
-        ensure_running(&config, Instant::now() + LIMIT, || panic!(
-            "spawned on an incompatible peer"
-        ))
+        ensure_running(&config, Instant::now() + LIMIT, || async {
+            panic!("spawned on an incompatible peer")
+        })
     );
     reply?;
     assert!(result.is_err());
@@ -287,7 +333,7 @@ async fn unsafe_directory_and_foreign_endpoint_are_left_alone() -> Result<()> {
     let temp = sandbox()?;
     let config = Config::load(Some(&temp.path().join(CONFIG)))?;
     let check = || {
-        ensure_running(&config, Instant::now() + LIMIT, || {
+        ensure_running(&config, Instant::now() + LIMIT, || async {
             panic!("unexpected spawn")
         })
     };

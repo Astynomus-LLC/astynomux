@@ -27,6 +27,7 @@ use tokio::io::BufReader;
 const USAGE: &str = "\
 Usage: astynomux-cli [--config PATH] COMMAND
 
+  --release-info         (print release and protocol versions as JSON)
   list
   create NAME [--repo PATH] [--adapter SOURCE] [-- PROGRAM ARG ...]
   create-acp NAME (--cwd PATH | --repo PATH) [--adapter claude|codex] [-- PROGRAM ARG ...]
@@ -139,6 +140,19 @@ async fn require_agent_api(socket: &Path, adapter: Option<&str>) -> Result<()> {
 #[tokio::main(flavor = "current_thread")]
 async fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1).peekable();
+    if args.next_if(|s| s == "--release-info").is_some() {
+        ensure!(args.next().is_none(), "{USAGE}");
+        let protocol = astynomux_core::protocol::VERSION;
+        println!(
+            "{}",
+            serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "protocol_major": protocol.major,
+                "protocol_minor": protocol.minor,
+            })
+        );
+        return Ok(());
+    }
     let config = if args.next_if(|s| s == "--config").is_some() {
         Some(PathBuf::from(
             args.next().context("--config requires a path")?,

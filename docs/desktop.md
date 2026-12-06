@@ -8,11 +8,19 @@ Use stable Rust and install the prerequisites for your platform:
 - **Linux:** Install the [GPUI build libraries for your distribution](https://github.com/zed-industries/zed/blob/69e2130295c2649963eb639fc70b4f2ee8ea1624/script/linux), plus GTK 3 and WebKitGTK 4.1 development packages (`libwebkit2gtk-4.1-dev` on Ubuntu). Use a Vulkan-capable X11 or Wayland display. On native Wayland, preview opens in a separate app-managed window.
 - **Windows:** Install the MSVC C++ tools, Windows SDK (`fxc.exe` for release shaders), and the stable WebView2 Runtime for preview. GNU/LLVM builds also need the matching `WebView2Loader.dll` next to the executable.
 
-From the repository root, run `cargo build`, then `target/debug/astynomux` (`.exe` on Windows). The desktop connects to the daemon or starts it if needed. For the CLI commands below, put `target/debug` on `PATH`. If you launch the desktop with `--config PATH`, pass the same option **before** the CLI command.
+From the repository root, run `cargo build --locked`, then `target/debug/astynomux` (`.exe` on Windows). Cargo fetches the tagged `astynomux-core` dependency at build time. No sibling checkout is needed. Alternatively, download the archive for your platform from the [desktop releases](https://github.com/Astynomus-LLC/astynomux/releases) and extract **all three executables** together. The desktop connects to the daemon or starts it if needed. For the CLI commands below, put the executable directory on `PATH`. If you launch the desktop with `--config PATH`, pass the same option **before** the CLI command.
 
 The desktop checks the **running daemon’s protocol**, not the binary on disk. Rebuilding `astynomux-core` does not upgrade a process that is already running. If the daemon is behind, the desktop shows both protocol versions. An older daemon that supports the session stream can keep serving compatible actions. A newer minor of the same major is accepted; a different major cannot be used.
 
-**To update safely:** save work in running terminals and agents first. Stop the old daemon through the terminal or service that launched it, install the matching `astynomux-core`, and reconnect. Stopping a daemon ends its running processes. The desktop can start the configured local daemon when none is listening; it never stops an occupied endpoint for you. For SSH or relay, update and start the daemon on its host.
+## Updates
+
+Open **Settings → Updates** to check the [desktop](https://github.com/Astynomus-LLC/astynomux/releases) and [core](https://github.com/Astynomus-LLC/astynomux-core/releases) channels. Opening the app or Settings does not check the internet. The desktop ships with its tested core release; a compatible core fix can be installed separately. A release version identifies a build, while the daemon’s wire protocol identifies supported operations.
+
+Updates use the official GitHub release asset for this operating system and architecture. The installer checks its SHA-256 against GitHub's release metadata, validates the archive contents, and checks the binaries' reported versions and protocols before selecting them. This trusts the official GitHub repository and HTTPS; a matching checksum is not an independent publisher signature. No update replaces the executable a running process is using.
+
+Downloading an update does not stop the app or a session. Restart the desktop alone to apply a desktop update without stopping its daemon. For a desktop-managed core you can use the new version at the next daemon start, or restart the app and core now. Save active work before confirming a core restart: restored panes are not restored processes. Force stop is a separate destructive choice, not the default.
+
+A manually started daemon, an explicitly configured `daemon_binary`, and daemons on SSH or relay hosts are not managed by the update buttons. A daemon started **before managed updates were introduced** cannot prove that the desktop owns it either. Save work and stop it once with its original launcher; on the next connection the desktop can start its managed copy. For recovery if a selected desktop build cannot start, run the original `astynomux --bundled` (or `astynomux --config PATH --bundled`) to open that copy without forwarding to the update.
 
 ## Direct SSH
 
@@ -25,7 +33,7 @@ On the **remote machine**, start `astynomux-core` as the account you will log in
 
 Host definitions contain only names, addresses, and key **paths** in the desktop preferences. Server fingerprints are separate, under `ssh-trust` beside the config; changing a name, username, or key file does not reset trust for that host and port. Removing a saved host does not remove its pin. Verify any legitimate server key replacement independently before changing its pin on disk.
 
-The client uses one `russh` login and opens a non-PTY exec channel for each [daemon connection](../PROTOCOL.md#endpoint-framing-and-versions). Server-side `MaxSessions` applies to simultaneous controls and views; allow enough channels for your pane count (OpenSSH defaults to 10). Unix clients use `SSH_AUTH_SOCK`; Windows clients use the OpenSSH agent named pipe. The remote helper uses the daemon’s existing native pathname socket on all three platforms, including WinSock AF_UNIX on Windows.
+The client uses one `russh` login and opens a non-PTY exec channel for each [daemon connection](https://github.com/Astynomus-LLC/astynomux-core/blob/v0.1.0/PROTOCOL.md#endpoint-framing-and-versions). Server-side `MaxSessions` applies to simultaneous controls and views; allow enough channels for your pane count (OpenSSH defaults to 10). Unix clients use `SSH_AUTH_SOCK`; Windows clients use the OpenSSH agent named pipe. The remote helper uses the daemon’s existing native pathname socket on all three platforms, including WinSock AF_UNIX on Windows.
 
 ### Observed SSH demo
 

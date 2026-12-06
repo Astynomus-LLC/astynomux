@@ -42,4 +42,4 @@ astynomux-cli message self "$worker" 'Use ledger.txt from your worktree.'
 astynomux-cli wait-report self "$worker"
 ```
 
-`message` delivers to a mailbox, not to the keyboard. The helper claims its task with `start-task` and returns its result with `report TEXT`. Use `inbox self` to replay and follow addressed mail. To transfer a task and its context to a new runtime, use `astynomux-cli handoff --help`; the [handoff contract](../PROTOCOL.md#handoff-v1) describes what crosses between worktrees.
+`message` delivers to a mailbox, not to the keyboard. The helper claims its task with `start-task` and returns its result with `report TEXT`. Use `inbox self` to replay and follow addressed mail. To transfer a task and its context to a new runtime, use `astynomux-cli handoff --help`; the [handoff contract](https://github.com/Astynomus-LLC/astynomux-core/blob/v0.1.0/PROTOCOL.md#handoff-v1) describes what crosses between worktrees.

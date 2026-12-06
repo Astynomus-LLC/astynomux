@@ -1,5 +1,5 @@
 //! Manual macOS proof, not part of the test suite. No downloads or accounts.
-//! Run `cargo build -p astynomux-core -p astynomux-cli --bins`, then
+//! Run `cargo build -p astynomux-cli --bins`, then
 //! `cargo run -p astynomux-cli --example local_harness_proof --
 //! /absolute/path/to/llama-server /absolute/path/to/model.gguf /path/to/omp /path/to/claude`.
 //! Tested equipment: upstream llama.cpp b12931 + Qwen2.5-3B-Instruct Q4_K_M.

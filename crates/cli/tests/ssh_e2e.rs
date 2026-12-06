@@ -4,6 +4,8 @@
 //! to log in with a key. No sudo, persistent keys, sshd service, or network host.
 #![cfg(unix)]
 
+#[path = "ssh_e2e/acp.rs"]
+mod acp;
 #[allow(dead_code)]
 #[path = "daemon_e2e/harness.rs"]
 mod harness;
@@ -20,7 +22,7 @@ use astynomux_client::{
     SshConnection, SshHost, connect_ssh,
     conversation::{ConversationItem, Role},
 };
-use harness::{DEADLINE, build_core_target, success};
+use harness::{DEADLINE, success};
 use hosts::{Auth, Node, Remote};
 use tokio::{process::Command, sync::watch, time::timeout};
 
@@ -283,10 +285,34 @@ async fn conversation(client: &DaemonClient, session: u64, pane: u64) -> Result<
     Ok(())
 }
 
+// Also exercises the shipping binaries and the pinned Git fixture from a clean
+// checkout without requiring sshd, a login account, or the sibling core repo.
+#[tokio::test]
+#[ignore = "builds the pinned core release's ACP test executable"]
+async fn pinned_acp_peer_serves_the_bundled_daemon() -> Result<()> {
+    let peer = acp::fixture()?;
+    let mut node = Node::start().await?;
+    let client = node.local();
+    let id = node.acp("field-journal", &peer).await?;
+    let pane = client
+        .list()
+        .await?
+        .into_iter()
+        .find(|session| session.id == id)
+        .context("missing local agent")?
+        .pane;
+    conversation(&client, id, pane).await?;
+    assert_eq!(
+        fs::read_to_string(node.case.path("field-note.txt"))?,
+        "Field note: four trail markers recorded.\n"
+    );
+    node.stop().await
+}
+
 #[tokio::test]
 #[ignore = "requires an OpenSSH server and local key tools"]
 async fn direct_ssh_two_daemons_and_live_views() -> Result<()> {
-    let peer = build_core_target("--test", "acp_e2e")?;
+    let peer = acp::fixture()?;
     let trust_root = tempfile::tempdir()?;
     let trust = trust_root.path().join("trust");
     let mut a = Remote::start("Observatory", Auth::Key).await?;
@@ -358,7 +384,7 @@ async fn live_ssh_hosts() -> Result<()> {
         ready.is_absolute() && !ready.exists(),
         "choose a fresh absolute readiness file"
     );
-    let peer = build_core_target("--test", "acp_e2e")?;
+    let peer = acp::fixture()?;
     let mut local = Node::start().await?;
     let mut a = Remote::start("Observatory", Auth::Key).await?;
     let b = Remote::start("Archive", Auth::Key).await?;

@@ -3,7 +3,6 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
-use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -18,51 +17,8 @@ use tokio::time::{interval, timeout};
 const CLI: &str = env!("CARGO_BIN_EXE_astynomux-cli");
 pub const DEADLINE: Duration = Duration::from_secs(10);
 
-// Cargo only provides CARGO_BIN_EXE_* for binaries in the package under test.
-// Ask it for the selected core artifact rather than guessing a sibling path.
-pub(super) fn build_core_target(kind: &str, target: &str) -> Result<PathBuf> {
-    let profile_dir = Path::new(CLI).parent().context("CLI profile directory")?;
-    let profile = profile_dir.file_name().context("CLI profile name")?;
-    let output = std::process::Command::new(env!("CARGO"))
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args(["build", "-p", "astynomux-core", kind, target])
-        .arg("--target-dir")
-        .arg(profile_dir.parent().context("CLI target directory")?)
-        .arg("--profile")
-        .arg(if profile == "debug" {
-            OsStr::new("dev")
-        } else {
-            profile
-        })
-        .arg("--message-format=json-render-diagnostics")
-        .output()
-        .with_context(|| format!("running cargo build for {target}"))?;
-    ensure!(
-        output.status.success(),
-        "building {target} ({}): {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let messages = serde_json::Deserializer::from_slice(&output.stdout);
-    for message in messages.into_iter::<serde_json::Value>() {
-        let message = message?;
-        if message["reason"] == "compiler-artifact"
-            && message["target"]["name"] == target
-            && let Some(exe) = message["executable"].as_str()
-        {
-            return Ok(PathBuf::from(exe));
-        }
-    }
-    bail!("Cargo did not report the {target} executable")
-}
-
-static DAEMON: LazyLock<PathBuf> = LazyLock::new(|| {
-    build_core_target("--bin", "astynomux-core").expect("building the daemon integration fixture")
-});
-
 pub struct Sandbox {
     dir: TempDir,
-    daemon: &'static Path,
 }
 
 impl Sandbox {
@@ -81,7 +37,6 @@ impl Sandbox {
         }
         Ok(Self {
             dir: dir.prefix("ax-").tempdir_in(base)?,
-            daemon: DAEMON.as_path(),
         })
     }
 
@@ -127,7 +82,7 @@ impl Sandbox {
     }
 
     pub fn daemon(&self) -> Command {
-        self.command(self.daemon)
+        self.command(env!("CARGO_BIN_EXE_astynomux-core"))
     }
 
     pub async fn git(&self, repo: &Path, args: &[&str]) -> Result<String> {

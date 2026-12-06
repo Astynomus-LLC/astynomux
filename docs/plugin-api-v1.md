@@ -112,7 +112,7 @@ The [agent status board](../crates/plugins/examples/agent-status.js) combines ac
 
 ## State and authority
 
-`api.events.subscribe(fn)` consumes the daemon's normalized stream. First `subscribed` with `states` (replace), then `agent_event` with `event` (upsert), or `agent_cleared` with `session,pane` (remove). On loss, `disconnected` invalidates the cut; resubscription replaces it, even when empty. See [the actual wire model](../PROTOCOL.md#agent-state-stream). Session and pane IDs and `timestamp_ms` are **decimal strings** here because JavaScript numbers cannot represent every wire u64. There is no replay cursor or synthetic idle transition.
+`api.events.subscribe(fn)` consumes the daemon's normalized stream. First `subscribed` with `states` (replace), then `agent_event` with `event` (upsert), or `agent_cleared` with `session,pane` (remove). On loss, `disconnected` invalidates the cut; resubscription replaces it, even when empty. See [the actual wire model](https://github.com/Astynomus-LLC/astynomux-core/blob/v0.1.0/PROTOCOL.md#agent-state-stream). Session and pane IDs and `timestamp_ms` are **decimal strings** here because JavaScript numbers cannot represent every wire u64. There is no replay cursor or synthetic idle transition.
 
 `api.storage.get(key)` returns JSON or `null`; `api.storage.set(key,value)` atomically saves plugin-private JSON outside the installed package. `api.timers.every(milliseconds, fn)` schedules a serial, coalescing callback while enabled, including when no daemon events arrive. Disabling drops all JS state, hooks, timers, registrations and views; storage survives.
 

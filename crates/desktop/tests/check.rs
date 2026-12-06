@@ -62,3 +62,35 @@ fn headless_checks_report_all_independent_lines_and_never_apply() {
     assert!(run(&module).status.success());
     assert!(!dir.path().join("plugin-host").exists());
 }
+
+#[test]
+fn release_probe_reports_the_pin_without_opening_a_workspace() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("absent").join("daemon.toml");
+    let out = Command::new(env!("CARGO_BIN_EXE_astynomux"))
+        .arg("--config")
+        .arg(&config)
+        .arg("--release-info")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let info: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        info["bundled_core_version"],
+        astynomux_core::RELEASE_VERSION
+    );
+    assert_eq!(
+        info["protocol_major"],
+        astynomux_core::protocol::VERSION.major
+    );
+    assert_eq!(
+        info["protocol_minor"],
+        astynomux_core::protocol::VERSION.minor
+    );
+    assert!(!config.parent().unwrap().exists());
+}

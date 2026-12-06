@@ -47,7 +47,7 @@ impl SessionWindow {
         let steps = if self.scope.host.is_some() {
             "Save work on the host before updating its daemon. Restarting ends running terminals and agents. Reconnect after the host administrator has restarted it."
         } else {
-            "Save your work first: stopping the daemon ends running terminals and agents. Install the matching astynomux-core if needed, stop the old daemon, then choose Reconnect."
+            "Open Updates to check the installed and running versions. Updating files does not stop live work; restarting the core does."
         };
         let viewport = w.viewport_size();
         Some(
@@ -96,6 +96,10 @@ impl SessionWindow {
                                 cx.notify();
                             },
                         )))
+                        .child(
+                            chrome::button("Updates", c)
+                                .on_click(cx.listener(|this, _, w, cx| this.show_updates(w, cx))),
+                        )
                         .child(self.reconnect_button("Reconnect", c, cx)),
                 ),
         )

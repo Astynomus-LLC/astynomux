@@ -7,7 +7,7 @@ default-run = "astynomux-cli"
 
 [dependencies]
 astynomux-client = { path = "../client" }
-astynomux-core = { path = "../core" }
+astynomux-core.workspace = true
 anyhow.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "signal"] }
 serde_json = "1"
