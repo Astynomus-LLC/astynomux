@@ -2,6 +2,10 @@
 
 The CLI connects to the same local daemon as the [desktop](desktop.md). Open the desktop, or start `astynomux-core` in a terminal for headless use. Examples assume the workspace’s `target/debug` directory is on `PATH`. If you use a custom [config](configuration.md), pass `--config PATH` before the subcommand.
 
+`ssh-stdio` is the noninteractive bridge used by the [desktop’s SSH transport](desktop.md#direct-ssh). It connects once to the CLI’s usual socket, without starting a daemon. It takes no arguments: stdin and stdout are the protocol, not a terminal. For a manual check, pipe a newline-terminated `list` request into `ssh -T HOST astynomux-cli ssh-stdio`; do not allocate a PTY or use a login script that prints banners on stdout.
+
+For a headless daemon, `astynomux-cli relay-keygen /pins/host.spki` creates an ML-DSA-65 identity in the current user's native keychain, exports only its public key and prints its SHA-256 fingerprint. Use the same OS account and unlocked credential store for `astynomux-cli [--config PATH] relay-serve HOST:PORT /pins/host.spki /pins/viewer.spki`. Both selector paths are absolute **public** SPKIs. Obtain the viewer pin independently; the selected viewer can control the daemon as its owner. Allow both fingerprints in the relay registry. No private-key file is read or written. For planned host-key rotation, generate a separate replacement, provision it as the viewer's trusted host pin, atomically allow the replacement and revoke the old fingerprint on the relay, then atomically replace `/pins/host.spki`. The running bridge checks both registry decisions before changing its signing identity. Already authenticated streams stay open. See [desktop relay setup](desktop.md#relay).
+
 ## Create, attach and detach
 
 ```sh

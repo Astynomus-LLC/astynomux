@@ -33,6 +33,8 @@ Select **review** in the sidebar. Run your agent in the pane, then open **Change
 
 ## Go further
 
+- **Reach another machine:** [Direct SSH](docs/desktop.md#direct-ssh) or [end-to-end encrypted relay](docs/desktop.md#relay)
 - **Connect agent status:** [Claude Code and Codex](docs/claude-codex.md) · [Pi, oh-my-pi and OpenCode](docs/pi-opencode.md)
-- **Customize the desktop:** [Layouts and mods](docs/window-layouts.md) · [Plugin API](docs/plugin-api-v1.md)
+- **Customize the desktop:** [Layouts and mods](docs/window-layouts.md) · [Session Pulse: jump to the next waiting agent](docs/plugin-api-v1.md#session-pulse) · [Plugin API](docs/plugin-api-v1.md)
 - **Build a client:** [Headless daemon](crates/core/README.md) · [Socket protocol](PROTOCOL.md) · [Checkpoint and recovery](PERSISTENCE.md)
+- **Build a relay transport:** [Shared frame and endpoint protocol](docs/relay-protocol.md) · [What the forwarder sees](docs/relay-metadata.md)

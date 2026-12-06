@@ -6,8 +6,8 @@ mod style;
 
 use std::sync::Arc;
 
-use crate::chrome::{FAMILY, MONO, TERMINAL_CURSOR as CURSOR, XXS};
-use astynomux_client::{Grid, Row, Style};
+use crate::chrome::{FAMILY, MONO, XXS};
+use astynomux_client::{Grid, Row, Style, theme::terminal::CURSOR};
 use gpui::{
     App, BorderStyle, Bounds, ContentMask, Hsla, LineLayout, Pixels, Point, Size, TextRun,
     UnderlineStyle, Window, fill, font, outline, point, px, rgb, size,

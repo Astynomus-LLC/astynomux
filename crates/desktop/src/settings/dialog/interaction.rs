@@ -20,6 +20,7 @@ fn sidebar_click_opens_an_occluding_dialog_and_close_restores_workspace(cx: &mut
     let (policy, _policy_rx) = watch::channel(true);
     let (view, cx) = cx.add_window_view(|w, cx| {
         let mut view = SessionWindow::new(
+            Default::default(),
             feed,
             client,
             runtime.handle().clone(),
@@ -30,6 +31,7 @@ fn sidebar_click_opens_an_occluding_dialog_and_close_restores_workspace(cx: &mut
         );
         view.set_view(
             SessionView::Ready(Arc::new(SessionSnapshot {
+                daemon_version: astynomux_client::VERSION,
                 desktop_policy: Some(DesktopPolicy {
                     enabled: true,
                     shell_tsp: false,

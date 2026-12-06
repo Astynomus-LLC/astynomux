@@ -9,12 +9,7 @@ use wry::{
 };
 use x11rb::{
     CURRENT_TIME,
-    connection::Connection,
-    errors::ReplyError,
-    protocol::{
-        ErrorKind,
-        xproto::{AtomEnum, ConnectionExt, InputFocus},
-    },
+    protocol::xproto::{ConnectionExt, InputFocus},
     rust_connection::RustConnection,
 };
 
@@ -70,7 +65,7 @@ impl Host {
             );
             let (connection, screen) = x11rb::connect(Some(display.name().as_str()))?;
             let connection = Rc::new(connection);
-            let parent = parent_xid(window, &connection, screen)?;
+            let parent = crate::x11_window::xid(window, &connection, screen)?;
             let scale = f64::from(window.scale_factor());
             // This is a live XID on GTK's server for the borrowed GPUI window,
             // not an XCB connection pointer cast to an Xlib Display.
@@ -256,62 +251,4 @@ fn physical_rect(rect: Rect, scale: f64) -> Rect {
         position: rect.position.to_physical::<i32>(scale).into(),
         size: rect.size.to_physical::<u32>(scale).into(),
     }
-}
-
-// GPUI 0.2.2 implements HasWindowHandle for its private X11 renderer only;
-// its public X11Window::window_handle() panics. Stamp this exact window via
-// GPUI's checked WM_CLASS write rather than guessing from title, geometry, or focus.
-fn parent_xid(window: &mut Window, connection: &RustConnection, screen: usize) -> Result<u32> {
-    let marker = format!(
-        "astynomux-{}-{}",
-        std::process::id(),
-        window.window_handle().window_id().as_u64()
-    );
-    window.set_app_id(&marker);
-    let result = find_marked_window(connection, connection.setup().roots[screen].root, &marker);
-    window.set_app_id("Astynomux");
-    result
-}
-
-fn find_marked_window(connection: &RustConnection, root: u32, marker: &str) -> Result<u32> {
-    let clients = connection
-        .intern_atom(false, b"_NET_CLIENT_LIST")?
-        .reply()?
-        .atom;
-    let pid_atom = connection.intern_atom(false, b"_NET_WM_PID")?.reply()?.atom;
-    let list = connection
-        .get_property(false, root, clients, AtomEnum::WINDOW, 0, u32::MAX)?
-        .reply()?;
-    // EWMH lists client XIDs even under a reparenting WM. Bare X servers
-    // (including Xvfb) have no list, so traverse the actual window tree.
-    let listed = list.value32().is_some_and(|mut ids| ids.next().is_some());
-    let mut pending = if listed {
-        list.value32().into_iter().flatten().collect()
-    } else {
-        connection.query_tree(root)?.reply()?.children
-    };
-    while let Some(id) = pending.pop() {
-        let class = connection
-            .get_property(false, id, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 128)?
-            .reply();
-        let class = match class {
-            Err(ReplyError::X11Error(error)) if error.error_kind == ErrorKind::Window => continue,
-            reply => reply?,
-        };
-        if class.value.split(|&b| b == 0).next() == Some(marker.as_bytes()) {
-            let pid = connection
-                .get_property(false, id, pid_atom, AtomEnum::CARDINAL, 0, 1)?
-                .reply()?;
-            if pid.value32().and_then(|mut values| values.next()) == Some(std::process::id()) {
-                return Ok(id);
-            }
-        }
-        if !listed {
-            match connection.query_tree(id)?.reply() {
-                Err(ReplyError::X11Error(error)) if error.error_kind == ErrorKind::Window => (),
-                reply => pending.extend(reply?.children),
-            }
-        }
-    }
-    bail!("Could not identify the GPUI window on GTK's X display")
 }

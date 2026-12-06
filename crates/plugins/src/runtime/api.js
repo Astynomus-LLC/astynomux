@@ -31,8 +31,8 @@
   // Only reference generation keeps a side table. Its keys are the served
   // functions themselves; no metadata, dispatchers or callback roots escape.
   const docs = reference ? new Map() : null;
-  function method(params, summary, fn) {
-    if (docs) docs.set(fn, {params, summary});
+  function method(params, summary, fn, permission) {
+    if (docs) docs.set(fn, {params, summary, permission});
     return fn;
   }
   const register = (kind, param, summary) => method("id, title, " + param, summary,
@@ -74,6 +74,21 @@
       "Map frame roles (listed below) to `#rrggbb` strings. Missing roles keep their default colors.")}),
     layouts: freeze({register: register("layout", "layout",
       "Select local surfaces with `{pane: id|null, panels: [id, …]}`; no duplicate panels. This is not the window layout file format.")}),
+    workspace: freeze({
+      subscribeSelection: method("fn",
+        "Receive the current local window selection in `fn(session, pane)` on activation, changes and reload. IDs are decimal strings, or null for no session / unresolved pane. Pending selection changes may coalesce between commands.",
+        fn => {
+          checkFunction(fn);
+          change("selection", "", "", "", ([session, pane]) => { sync(fn(session, pane)); });
+        }),
+      focusSession: method("session, pane?",
+        "Request navigation to an existing session, optionally focusing a specific pane. Pass decimal string IDs. Only during a user-invoked command; its last request takes effect if the command succeeds and the target still exists.",
+        (session, pane) => {
+          if (typeof session !== "string" || (pane !== undefined && (typeof pane !== "string" || !pane.length)))
+            throw new Fail("expected decimal string IDs");
+          change("focus", session, pane === undefined ? "" : pane, "", null);
+        })
+    }),
     events: freeze({
       subscribe: method("fn", "Receive normalized state frames in `fn(frame)`; see the state reducer below.", fn => {
         checkFunction(fn);
@@ -99,35 +114,47 @@
     }),
     network: freeze({request: method("spec",
       "Requires network. Pass `{method, url, headers?, body?}`; returns `{status, body}` (text), including non-2xx responses.",
-      spec => parse(broker("network.request", encode(spec))))}),
+      spec => parse(broker("network.request", encode(spec))), "network")}),
     exec: freeze({run: method("argv, stdin?",
       "Requires exec; arbitrary programs also require network. Pass literal argv and optional UTF-8 input. Returns `{code, stdout, stderr}`.",
       (argv, stdin) => {
         const input = {__proto__: null, argv};
         if (stdin !== undefined) input.stdin = stdin;
         return parse(broker("exec.run", encode(input)));
-      })})
+      }, "exec")})
   });
-  defineProperty(globalThis, "api", {value: api, enumerable: true});
   if (docs) {
     const lines = [];
     for (const [group, members] of Object.entries(api)) {
       if (group === "version") continue;
       for (const [name, fn] of Object.entries(members)) {
-        const {params, summary} = docs.get(fn);
-        lines.push("- `api." + group + "." + name + "(" + params + ")` — " + summary);
+        const {params, summary, permission} = docs.get(fn);
+        lines.push("- `api." + group + "." + name + "(" + params + ")` — " +
+          (permission ? "[permission: " + permission + "] " : "") + summary);
       }
     }
     return lines.join("\n");
   }
 
+  // The host moves this temporary property into an immutable global lexical
+  // binding before loading any guest. Reflecting over globals cannot recover it.
+  defineProperty(globalThis, "api", {value: api, configurable: true});
+  // Only host-supplied source is validated. Revoking *all* intrinsic dynamic
+  // code constructors also closes computed/reflected routes to unvalidated code.
+  for (const fn of [function(){}, function*(){}, async function(){}, async function*(){}])
+    delete Object.getPrototypeOf(fn).constructor;
+  delete globalThis.Function;
+  delete globalThis.eval;
+
   // Never inspect thrown values via coercion, stack formatting or a property getter.
   // Proxy is deliberately not an installed intrinsic, so own-descriptor lookup is inert.
   return thrown => {
-    if (typeof thrown === "string") return slice(thrown, 0, 256);
+    if (typeof thrown === "string") return "\0" + slice(thrown, 0, 256);
     if (thrown !== null && typeof thrown === "object") {
       const d = getOwnPropertyDescriptor(thrown, "message");
-      if (d && hasOwn(d, "value") && typeof d.value === "string") return slice(d.value, 0, 256);
+      const stack = getOwnPropertyDescriptor(thrown, "stack");
+      const trace = stack && hasOwn(stack, "value") && typeof stack.value === "string" ? slice(stack.value, 0, 2048) : "";
+      if (d && hasOwn(d, "value") && typeof d.value === "string") return trace + "\0" + slice(d.value, 0, 256);
     }
     return "plugin threw an exception";
   };

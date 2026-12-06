@@ -11,18 +11,12 @@ use tokio::{sync::watch, time};
 
 use crate::{
     DaemonClient, Row, Size,
-    connection::{RECONNECT_DELAY, receive, recoverable},
+    connection::{WatchRetry, WatchView, receive, recoverable},
 };
 
 /// A borrowed `Ready` value is a complete cut, never an unapplied frame delta.
 /// Keep watch borrows short and don't hold them across an await.
-#[derive(Debug)]
-pub enum PaneView {
-    Connecting,
-    Ready(Grid),
-    Unavailable(String),
-    Ended,
-}
+pub type PaneView = WatchView<Grid>;
 
 #[derive(Debug)]
 pub struct Grid {
@@ -50,12 +44,6 @@ impl Grid {
     }
 }
 
-// Explicit daemon rejections and incompatible versions are terminal. A bad
-// frame is different: the protocol calls for reattachment at a fresh cut.
-// Budget *attachments*, not consecutive frames: a peer might send a valid
-// snapshot and then a bad splice on every connection.
-const MAX_INVALID_STREAMS: u8 = 3;
-
 #[derive(Debug)]
 struct InvalidStream;
 
@@ -75,8 +63,8 @@ fn invalid_stream(error: &anyhow::Error) -> bool {
 impl DaemonClient {
     /// Follow this exact pane on a dedicated socket. Losing the last receiver
     /// closes only this view, even during a partial read or reconnect backoff.
-    /// Recoverable disconnects retry after one second. A malformed stream
-    /// gets a fresh attach; the third malformed stream in this watch is terminal.
+    /// Local watches can restart malformed streams. Resumable remote watches
+    /// retry only transport loss and keep the last complete grid read-only.
     pub async fn watch_pane(
         &self,
         session: u64,
@@ -92,35 +80,21 @@ impl DaemonClient {
         });
         let follow = async {
             let mut generation = 0;
-            let mut invalid = 0;
+            let mut retry = self.watch_retry();
             loop {
                 let error = match self
-                    .follow_pane(session, pane, updates, &mut generation)
+                    .follow_pane(session, pane, updates, &mut generation, &mut retry)
                     .await
                 {
                     Ok(()) => return Ok(()), // ended: never reattach to another generation
                     Err(e) => e.context(format!("watch session {session} pane {pane}")),
                 };
-                let retry = if recoverable(&error) {
-                    true
-                } else if invalid_stream(&error) {
-                    invalid += 1;
-                    invalid < MAX_INVALID_STREAMS
-                } else {
-                    false
-                };
-                let reason = format!("{error:#}");
-                updates.send_if_modified(|view| {
-                    if matches!(view, PaneView::Unavailable(old) if *old == reason) {
-                        return false;
-                    }
-                    *view = PaneView::Unavailable(reason);
-                    true
-                });
-                if !retry {
+                let Some(delay) =
+                    retry.failed(updates, &error, recoverable(&error), invalid_stream(&error))
+                else {
                     return Err(error);
-                }
-                time::sleep(RECONNECT_DELAY).await;
+                };
+                time::sleep(delay).await;
             }
         };
         // Cancelling the read is safe because this drops its socket and buffer
@@ -138,6 +112,7 @@ impl DaemonClient {
         pane: u64,
         updates: &watch::Sender<PaneView>,
         generation: &mut u64,
+        retry: &mut WatchRetry,
     ) -> Result<()> {
         let (mut reader, mut reply) = self
             .open(Request::Attach {
@@ -153,6 +128,9 @@ impl DaemonClient {
                     let first = *generation != new_generation;
                     publish(updates, session, pane, new_generation, first, frame)
                         .context(InvalidStream)?;
+                    if first {
+                        retry.attached();
+                    }
                     *generation = new_generation;
                 }
                 Reply::Ended => {

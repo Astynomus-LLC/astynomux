@@ -11,7 +11,6 @@ use crate::chrome::{
 };
 
 pub(super) type BoxNode = Stateful<Div>;
-const C: Chrome = Chrome::DARK;
 
 fn spacing(name: &str) -> Option<Pixels> {
     Some(match name {
@@ -190,20 +189,20 @@ pub(super) fn role(node: &UiNode, part: &str) -> bool {
         .is_some_and(|r| r.split(['.', '-']).any(|s| s == part))
 }
 
-pub(super) fn tone(name: &str) -> Option<u32> {
+pub(super) fn tone(name: &str, palette: Chrome) -> Option<u32> {
     Some(match name {
-        "danger" | "error" | "negative" | "removed" => C.error,
-        "warning" | "attention" | "warn" => C.attention,
-        "success" | "positive" | "added" => C.done,
-        "accent" => C.accent,
-        "info" | "link" => C.focus,
-        "muted" | "dim" | "secondary" => C.muted,
-        "subtle" | "faint" => C.faint,
+        "danger" | "error" | "negative" | "removed" => palette.error,
+        "warning" | "attention" | "warn" => palette.attention,
+        "success" | "positive" | "added" => palette.done,
+        "accent" => palette.accent,
+        "info" | "link" => palette.focus,
+        "muted" | "dim" | "secondary" => palette.muted,
+        "subtle" | "faint" => palette.faint,
         _ => return None,
     })
 }
 
-pub(super) fn frame(node: &UiNode, region: Region) -> BoxNode {
+pub(super) fn frame(node: &UiNode, region: Region, palette: Chrome) -> BoxNode {
     use UiKind::*;
     let p = &node.content;
     // Keep flex's intrinsic minimum. A zero minimum on every descendant
@@ -217,7 +216,7 @@ pub(super) fn frame(node: &UiNode, region: Region) -> BoxNode {
             .items_start()
             .gap(XS)
             .when(role(node, "welcome"), |row| row.max_w_full()),
-        Divider => el.h(HAIR).bg(rgb(C.edge)),
+        Divider => el.h(HAIR).bg(rgb(palette.edge)),
         Spacer => el.h(p
             .layout
             .as_deref()
@@ -238,13 +237,13 @@ pub(super) fn frame(node: &UiNode, region: Region) -> BoxNode {
             .rounded(RADIUS)
             .font_family(FAMILY)
             .text_size(CAPTION)
-            .bg(rgb(C.strip)),
+            .bg(rgb(palette.strip)),
         Card if role(node, "welcome") => el.flex_col().items_center().py(XL).gap(MD),
         Card if role(node, "user") => el
             .flex_col()
             .ml_auto()
             .max_w(relative(0.78))
-            .bg(rgb(C.selected))
+            .bg(rgb(palette.selected))
             .rounded(PANE_RADIUS)
             .px(MD)
             .py(SM),
@@ -254,15 +253,15 @@ pub(super) fn frame(node: &UiNode, region: Region) -> BoxNode {
             .rounded(PANE_RADIUS)
             .px(MD)
             .py(SM)
-            .bg(rgb(C.surface)),
+            .bg(rgb(palette.surface)),
         Preferences => el
             .flex_col()
             .gap(MD)
-            .bg(rgb(C.surface))
+            .bg(rgb(palette.surface))
             .rounded(PANE_RADIUS)
             .p(LG)
             .border_1()
-            .border_color(rgb(C.edge)),
+            .border_color(rgb(palette.edge)),
         Section | Checklist | Agent | List | Table | Facts => el.flex_col().gap(XS),
         Badge | Button | Keys => el
             .flex_row()
@@ -273,7 +272,7 @@ pub(super) fn frame(node: &UiNode, region: Region) -> BoxNode {
             .rounded(RADIUS)
             .px(XS)
             .py(XXS)
-            .bg(rgb(C.selected))
+            .bg(rgb(palette.selected))
             .text_size(CAPTION),
         Item => el.flex_col().gap(XXS).px(SM).py(XS).rounded(RADIUS),
         Chart => el
@@ -283,12 +282,12 @@ pub(super) fn frame(node: &UiNode, region: Region) -> BoxNode {
             .ml(SM)
             .border_l_1()
             .border_b_1()
-            .border_color(rgb(C.edge)),
+            .border_color(rgb(palette.edge)),
         Meter => el
             .flex_col()
             .gap(XXS)
             .text_size(MICRO)
-            .text_color(rgb(C.muted)),
+            .text_color(rgb(palette.muted)),
         Picker => el.flex_col().min_h_0().w_full().gap(XS),
         Markdown | EditableDocument => el.flex_col().min_w_0().whitespace_normal(),
         _ => el.flex_col(),
@@ -297,22 +296,22 @@ pub(super) fn frame(node: &UiNode, region: Region) -> BoxNode {
         Some(UiPurpose::Composer) => el
             .gap(SM)
             .rounded(px(16.))
-            .bg(rgb(C.surface))
+            .bg(rgb(palette.surface))
             .border_1()
-            .border_color(rgb(C.edge))
+            .border_color(rgb(palette.edge))
             .shadow_sm()
             .px(LG)
             .py(MD),
         Some(UiPurpose::ModelChip) => el
             .rounded(RADIUS)
-            .bg(rgb(C.selected))
+            .bg(rgb(palette.selected))
             .px(SM)
             .py(XXS)
             .text_size(CAPTION),
-        Some(UiPurpose::EffortChip) => el.text_size(MICRO).text_color(rgb(C.accent)),
-        Some(UiPurpose::Working) => el.text_color(rgb(C.focus)).text_size(CAPTION),
+        Some(UiPurpose::EffortChip) => el.text_size(MICRO).text_color(rgb(palette.accent)),
+        Some(UiPurpose::Working) => el.text_color(rgb(palette.focus)).text_size(CAPTION),
         Some(UiPurpose::Question | UiPurpose::Approval) => {
-            el.border_l_2().border_color(rgb(C.attention)).pl(MD)
+            el.border_l_2().border_color(rgb(palette.attention)).pl(MD)
         }
         Some(UiPurpose::Submit | UiPurpose::Interrupt) => el.rounded_full().px(SM).py(XS),
         None => el,
@@ -323,7 +322,7 @@ pub(super) fn frame(node: &UiNode, region: Region) -> BoxNode {
                 "mono" | "code" => el.font_family(FAMILY),
                 "strong" | "bold" => el.font_weight(FontWeight::BOLD),
                 "em" | "italic" => el.italic(),
-                other => match tone(other) {
+                other => match tone(other, palette) {
                     Some(c) => el.text_color(rgb(c)),
                     None => el,
                 },
@@ -337,15 +336,15 @@ pub(super) fn frame(node: &UiNode, region: Region) -> BoxNode {
             .font_weight(FontWeight::BOLD);
     }
     if role(node, "version") || role(node, "tip") || role(node, "usage") {
-        el = el.text_size(MICRO).text_color(rgb(C.muted));
+        el = el.text_size(MICRO).text_color(rgb(palette.muted));
     }
     if role(node, "title") || role(node, "heading") {
         el = el.font_weight(FontWeight::SEMIBOLD);
     }
     if role(node, "thought") || role(node, "thinking") {
-        el = el.text_color(rgb(C.muted));
+        el = el.text_color(rgb(palette.muted));
     }
-    if let Some(color) = p.tone.as_deref().and_then(tone) {
+    if let Some(color) = p.tone.as_deref().and_then(|name| tone(name, palette)) {
         el = el.text_color(rgb(color));
     }
     if region == Region::Main && node.kind == Markdown {

@@ -1,8 +1,8 @@
 use super::{changes::Tone, *};
 use crate::{
     chrome::{
-        BODY, CAPTION, Chrome, DOT, FAMILY, FILES_WIDTH, HAIR, HEADER, Icon, LINE, MD, PANE_RADIUS,
-        RADIUS, ROW, SM, TASK_STACK_WIDTH, XS, button, hint, icon,
+        BODY, CAPTION, Chrome, DOT, FAMILY, FILES_WIDTH, HAIR, HEADER, Icon, LINE, MD, RADIUS, ROW,
+        SM, TASK_STACK_WIDTH, XS, button, glass, hairline, hint, icon,
     },
     task_source::github::Host,
 };
@@ -26,7 +26,7 @@ fn panel(c: Chrome) -> Div {
     div()
         .rounded(RADIUS)
         .border_1()
-        .border_color(rgb(c.edge))
+        .border_color(hairline(c))
         .bg(rgb(c.canvas))
 }
 
@@ -297,7 +297,7 @@ impl TaskSurface {
             .flex_col()
             .p(SM)
             .gap(XS)
-            .bg(rgb(c.canvas))
+            .bg(rgb(c.strip))
             .border_color(rgb(c.edge))
             .when(self.stacked_files, |d| {
                 d.h(LINE + SM * 2. + XS + HAIR + ROW * self.files.len().min(3) as f32)
@@ -369,21 +369,17 @@ impl TaskSurface {
 impl Render for TaskSurface {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = Chrome::current(cx);
-        let mut page = div()
+        let mut page = glass(c)
             .size_full()
             .min_w_0()
             .min_h_0()
-            .rounded(PANE_RADIUS)
-            .border_1()
-            .border_color(rgb(c.edge))
             .track_focus(&self.focus)
             .overflow_hidden()
             .flex()
             .flex_col()
             .text_size(BODY)
             .text_color(rgb(c.ink))
-            .line_height(LINE)
-            .bg(rgb(c.surface));
+            .line_height(LINE);
         let mut identity = row()
             .flex_1()
             .min_w_0()
@@ -391,7 +387,7 @@ impl Render for TaskSurface {
             .child(
                 div()
                     .flex_none()
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .child("Task"),
             );
         if let Some(Ok((repo, base))) = &self.source {
@@ -422,7 +418,7 @@ impl Render for TaskSurface {
                 .h(HEADER)
                 .px(MD)
                 .border_b_1()
-                .border_color(rgb(c.edge))
+                .border_color(hairline(c))
                 .child(identity)
                 .when(self.writing.is_none(), |d| {
                     d.child(
@@ -444,7 +440,7 @@ impl Render for TaskSurface {
             .px(MD)
             .py(SM)
             .border_b_1()
-            .border_color(rgb(c.edge));
+            .border_color(hairline(c));
         host = match &self.host {
             None => host.child(note("Reading pull request and CI…", c.muted)),
             Some(Ok(h)) => host.child(self.host_section(h, c, cx)),

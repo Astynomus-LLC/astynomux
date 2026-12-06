@@ -169,8 +169,9 @@ impl ConversationPane {
             if self.between_turns() && self.editor.read(cx).sendable() {
                 actions = actions.child(
                     button("Send", c)
-                        .bg(rgb(c.selected))
-                        .text_color(rgb(c.focus))
+                        .bg(rgb(c.rail))
+                        .text_color(rgb(c.rail_ink))
+                        .hover(move |s| s.bg(rgb(c.rail_selected)).text_color(rgb(c.rail_ink)))
                         .on_click(cx.listener(|pane, click: &gpui::ClickEvent, _, cx| {
                             if click.standard_click() && click.click_count() == 1 {
                                 pane.send_draft(cx);
@@ -182,7 +183,7 @@ impl ConversationPane {
             }
         }
         let field = self.editor.read(cx);
-        let box_ = div()
+        let box_ = crate::chrome::glass(c)
             .w_full()
             .min_w_0()
             .flex()
@@ -190,10 +191,6 @@ impl ConversationPane {
             .gap(SM)
             .px(MD)
             .py(SM)
-            .rounded(PANE_RADIUS)
-            .border_1()
-            .border_color(rgb(c.edge))
-            .bg(rgb(c.surface))
             .when(show_editor, |d| d.child(self.editor.clone()))
             .when(!show_editor, |d| {
                 d.child(div().h(XL).truncate().text_color(rgb(c.muted)).child(

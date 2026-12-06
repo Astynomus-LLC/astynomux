@@ -122,10 +122,13 @@ impl Grant {
         session: u64,
         io: &Handle,
     ) -> Result<(Self, mpsc::Receiver<Call>)> {
+        let socket = client
+            .local_socket()
+            .context("browser preview grants are only available for a local daemon")?;
         let mut secret = [0; KEY_BYTES];
         getrandom::fill(&mut secret).map_err(|e| anyhow!("generating preview grant: {e}"))?;
         let key: Arc<str> = hex::encode(secret).into();
-        let path = endpoint(&client.socket_path, session, &key)?;
+        let path = endpoint(socket, session, &key)?;
         let _entered = io.enter();
         let listener = Listener::bind(&path).context("binding private preview endpoint")?;
         let (tx, rx) = mpsc::channel(1);

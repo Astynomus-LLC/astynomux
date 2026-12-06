@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
 use anyhow::{Context as _, Result, ensure};
+use astynomux_client::theme::FrameRole;
 use astynomux_plugins::{Snapshot, Theme};
 use gpui::{Context, Div, Entity, Focusable, Window, WindowAppearance, div, prelude::*, rgb};
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,7 @@ use super::{
 };
 use crate::{
     SessionWindow,
-    chrome::{CAPTION, Chrome, FrameRole, MD, SM, XS},
+    chrome::{CAPTION, Chrome, MD, SM, XS},
     text_field::{FieldKind, TextField},
 };
 
@@ -19,9 +20,22 @@ use crate::{
 #[serde(rename_all = "lowercase")]
 enum Mode {
     #[default]
-    Dark,
     Light,
+    Dark,
     System,
+}
+
+impl Mode {
+    fn base(self, system: WindowAppearance) -> Chrome {
+        match self {
+            Self::Light => Chrome::LIGHT,
+            Self::Dark => Chrome::DARK,
+            Self::System => match system {
+                WindowAppearance::Light | WindowAppearance::VibrantLight => Chrome::LIGHT,
+                WindowAppearance::Dark | WindowAppearance::VibrantDark => Chrome::DARK,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
@@ -66,7 +80,7 @@ impl From<HexColor> for String {
     }
 }
 
-#[derive(Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct FrameTheme {
     mode: Mode,
@@ -78,30 +92,23 @@ pub(super) struct FrameTheme {
 
 impl FrameTheme {
     pub(super) fn is_default(&self) -> bool {
-        self.mode == Mode::Dark && self.plugin.is_none() && self.colors.is_empty()
+        self.mode == Mode::default() && self.plugin.is_none() && self.colors.is_empty()
     }
 
     fn resolve(&self, system: WindowAppearance, snapshot: &Snapshot) -> Chrome {
-        let mut frame = match self.mode {
-            Mode::Dark => Chrome::DARK,
-            Mode::Light => Chrome::LIGHT,
-            Mode::System => match system {
-                WindowAppearance::Light | WindowAppearance::VibrantLight => Chrome::LIGHT,
-                WindowAppearance::Dark | WindowAppearance::VibrantDark => Chrome::DARK,
-            },
-        };
+        let mut frame = self.mode.base(system);
         // Save identities, not instance generations or a copy of guest colors. An
         // unload restores the base palette; a reload picks up the new contribution.
         if let Some(theme) = self.plugin.as_ref().and_then(|p| p.find(snapshot)) {
             for (name, color) in &theme.colors {
                 if let (Some(role), Some(color)) = (FrameRole::named(name), HexColor::parse(color))
                 {
-                    *role.color(&mut frame) = color.0;
+                    role.set(&mut frame.0, color.0);
                 }
             }
         }
         for (&role, &color) in &self.colors {
-            *role.color(&mut frame) = color.0;
+            role.set(&mut frame.0, color.0);
         }
         frame
     }
@@ -205,11 +212,16 @@ impl Settings {
         Self::update(path, |prefs| {
             prefs.theme = theme;
             prefs.background_image = image;
+            Ok(())
         })
     }
 }
 
 impl SessionWindow {
+    pub(crate) fn trusted_chrome(&self, window: &Window) -> Chrome {
+        self.settings.prefs.theme.mode.base(window.appearance())
+    }
+
     pub(crate) fn frame_chrome(&self, window: &Window) -> Chrome {
         self.settings
             .prefs
@@ -292,8 +304,8 @@ impl SessionWindow {
         let enabled = !dialog.saving;
         let choices = div().flex().gap(XS).children(
             [
-                (Mode::Dark, "Dark"),
                 (Mode::Light, "Light"),
+                (Mode::Dark, "Dark"),
                 (Mode::System, "System"),
             ]
             .into_iter()
@@ -441,6 +453,8 @@ mod tests {
                 colors: [
                     ("ink".into(), "#aabbcc".into()),
                     ("accent".into(), "#000000".into()),
+                    ("rail".into(), "#121314".into()),
+                    ("rail_ink".into(), "#cccccc".into()),
                 ]
                 .into(),
             },
@@ -455,15 +469,24 @@ mod tests {
                 grants: Default::default(),
                 generation: 1,
                 ui: Arc::new(ui),
+                blocked_shortcuts: Default::default(),
                 error: None,
             },
         );
-        let prefs: FrameTheme = serde_json::from_str(r##"{"mode":"system","plugin":{"plugin":"desk","theme":"ink"},"colors":{"accent":"#Aa00Ff"}}"##).unwrap();
+        let prefs: FrameTheme = serde_json::from_str(
+            r##"{"mode":"system","plugin":{"plugin":"desk","theme":"ink"},"colors":{"accent":"#Aa00Ff","rail_ink":"#f8f9fa","rail_selected":"#444546"}}"##,
+        )
+        .unwrap();
         let light = prefs.resolve(WindowAppearance::VibrantLight, &cut);
         assert_eq!(
             (light.ink, light.accent, light.surface),
             (0xaabbcc, 0xaa00ff, Chrome::LIGHT.surface)
         );
+        assert_eq!(
+            (light.rail, light.rail_ink, light.rail_selected),
+            (0x121314, 0xf8f9fa, 0x444546)
+        );
+        assert_eq!(prefs.mode.base(WindowAppearance::Light), Chrome::LIGHT);
         let info = cut.plugins.get_mut("desk").unwrap();
         info.generation += 1;
         Arc::make_mut(&mut info.ui)
@@ -480,6 +503,36 @@ mod tests {
             (fallback.ink, fallback.accent),
             (Chrome::LIGHT.ink, 0xaa00ff)
         );
+        assert_eq!(
+            (fallback.rail, fallback.rail_ink),
+            (Chrome::LIGHT.rail, 0xf8f9fa)
+        );
+    }
+
+    #[test]
+    fn missing_theme_uses_light_but_an_explicit_dark_choice_survives_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop.json");
+        let snapshot = Snapshot::default();
+        let initial = Settings::read(path.clone()).unwrap();
+        assert_eq!(
+            initial
+                .prefs
+                .theme
+                .resolve(WindowAppearance::Dark, &snapshot),
+            Chrome::LIGHT
+        );
+        let dark: FrameTheme = serde_json::from_str(r#"{"mode":"dark"}"#).unwrap();
+        Settings::save_appearance(path.clone(), dark, None).unwrap();
+        Settings::save_native_ui(path.clone(), false).unwrap();
+        let saved = Settings::read(path).unwrap();
+        assert_eq!(
+            saved
+                .prefs
+                .theme
+                .resolve(WindowAppearance::Light, &snapshot),
+            Chrome::DARK
+        );
     }
 
     #[test]
@@ -488,8 +541,10 @@ mod tests {
         let path = dir.path().join("desktop.json");
         Settings::save_native_ui(path.clone(), false).unwrap();
         Settings::save_preview_device(path.clone(), crate::browser::Device::Phone).unwrap();
-        let theme =
-            serde_json::from_str(r##"{"mode":"light","colors":{"strip":"#123456"}}"##).unwrap();
+        let theme = serde_json::from_str(
+            r##"{"mode":"light","colors":{"strip":"#123456","rail_selected":"#38393a"}}"##,
+        )
+        .unwrap();
         Settings::save_appearance(path.clone(), theme, Some("art/bg.png".into())).unwrap();
         assert!(!Settings::read(path.clone()).unwrap().native_ui());
         Settings::save_native_ui(path.clone(), true).unwrap();
@@ -500,8 +555,8 @@ mod tests {
             .theme
             .resolve(WindowAppearance::Dark, &Snapshot::default());
         assert_eq!(
-            (frame.strip, frame.canvas),
-            (0x123456, Chrome::LIGHT.canvas)
+            (frame.strip, frame.rail_selected, frame.canvas),
+            (0x123456, 0x38393a, Chrome::LIGHT.canvas)
         );
         assert_eq!(
             settings.appearance(false).background.as_deref(),

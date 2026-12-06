@@ -1,10 +1,14 @@
-# Astynomux local protocol 1.10
+# Astynomux local protocol 1.11
 
 The daemon owns sessions, processes, terminal grids, live UI trees, conversations, per-pane agent state, per-session mailboxes and configured schedules. A connection is one control transaction or one opt-in stream: terminal rows, a retained tree, a conversation, global agent state or one addressed mailbox. A connection is not the lifetime of a session.
 
 ## Endpoint, framing and versions
 
-Connect to the configured **filesystem AF_UNIX stream socket** on the same host. There is no TCP listener, HTTP, relay, TLS, login or handshake. Access to this private endpoint grants control of processes running as its user; do not proxy or share it. `socket_path` defaults to `data_dir/astynomux.sock`, with `data_dir` defaulting to `~/.local/share/astynomux`. Client and daemon must select the same config (default `~/.config/astynomux/config.toml`, or `--config PATH`). See [README](README.md) for setup.
+The daemon listens only on its private **filesystem AF_UNIX stream socket**. There is no TCP listener, HTTP, relay, TLS, login or daemon handshake. Access grants control of the daemon user's processes. Do not expose this socket on a network listener. `socket_path` defaults to `data_dir/astynomux.sock`, with `data_dir` defaulting to `~/.local/share/astynomux`. Local clients and the daemon must select the same config (default `~/.config/astynomux/config.toml`, or `--config PATH`).
+
+For [direct SSH](docs/desktop.md#direct-ssh), one authenticated SSH exec channel (no PTY) runs `astynomux-cli ssh-stdio` on the daemon host. The helper connects one local socket, copies stdin to the socket and socket replies to stdout, and writes diagnostics only to stderr. It neither launches the daemon nor interprets records. Open a fresh channel wherever this document calls for a fresh connection. The version, framing, stream semantics, and authority of a socket holder are identical.
+
+For [relay](docs/desktop.md#relay), the daemon still listens only on its private socket. An explicitly started `astynomux-cli relay-serve` pairs outbound through the relay, authenticates the desktop's pinned key, then bridges that circuit to one fresh daemon socket. There is no relay request type. Disconnect releases viewers, not processes. Re-subscribing yields fresh snapshots, not replay of uncertain inputs or a log of output the daemon no longer retains.
 
 Each record is one UTF-8 JSON **object** followed by LF (`0a`). Escape newlines inside strings. Do not pretty-print, use a BOM, send blank lines, or repeat object keys. JSON whitespace, including CR immediately before LF, is accepted. Read through LF, not to the end of one socket read: a record can span reads, and a read can contain several records. EOF before LF is truncation, even if the pending JSON would otherwise parse. A **request** may contain at most 1,048,576 bytes before LF (including any CR/whitespace). An oversize request is rejected without waiting for LF. Replies, especially initial snapshots, may exceed 1 MiB. Read attached streams incrementally rather than reading until EOF or accumulating all frames.
 
@@ -12,7 +16,7 @@ Every request, reply, stream frame and terminal event has these **top-level** fi
 
 | Field | Meaning |
 |---|---|
-| `version` | Object with required unsigned 64-bit integer `major` and `minor`. Current control writers use `{"major":1,"minor":10}`. Plain terminal frames, `ended` and `detached` retain 1.0; Kitty frames retain 1.4 and retained-tree snapshots/updates retain 1.8. |
+| `version` | Object with required unsigned 64-bit integer `major` and `minor`. Current control writers use `{"major":1,"minor":11}`. Plain terminal frames, `ended` and `detached` retain 1.0; Kitty frames retain 1.4 and retained-tree snapshots/updates retain 1.8. |
 | `type` | Required case-sensitive string identifying the request or reply. Values below are literal. |
 
 All other fields are siblings of `type`, except for explicitly nested objects below. JSON field order does not matter. Receivers validate the version **before dispatching the payload**; an unknown major in a syntactically valid envelope gets `unsupported_version` even if the type is unfamiliar or its fields do not match v1. An ill-formed/missing version is `invalid_message`. Replies to incompatible requests use the daemon's own version.
@@ -46,6 +50,7 @@ Open a **fresh connection for each control request**. Write one request and read
 | `inspect` (1.1) | `session`: session ID. | `session` (details below) |
 | `split` (1.1) | `session`, optional `pane`, `axis`: `"horizontal"` (left/right) or `"vertical"` (top/bottom), `command`: argv, default `[]`. New child uses the target's launch directory and session worktree. | `created` with the same session ID and newly focused pane ID |
 | `close_pane` (1.1) | `session`, optional `pane`. Collapse the parent split; closing the last leaf removes the session. Never removes a worktree. | `ok` |
+| `close_split_pane` (1.11) | `session`, required `pane`, optional `launch`: close only this leaf and its inspected foreground. Requires a surviving sibling and an exact foreground ID match (`null`/absent means no foreground reservation). A `conflict` changes nothing. Never substitute `close_pane` on older hosts. | `ok` |
 | `respawn` (1.1) | `session`, optional `pane`. Explicitly re-run the stopped pane's saved launch command. A running target is a `conflict`. | `ok` |
 | `subscribe` (1.2) | None. Global; includes future sessions and panes. | `subscribed` (atomic snapshot), then the [agent stream](#agent-state-stream) |
 | `observe` (1.2; producer only) | `run`: opaque pane-generation string; `observation`: `{state, detail?}` after native normalization. | `ok` after applying the observation, including a duplicate state |

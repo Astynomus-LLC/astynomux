@@ -1,17 +1,112 @@
 //! The startup reference describes this binary, not a separately versioned API list.
-use std::path::Path;
+use std::{collections::BTreeMap, fs, io, path::Path, sync::LazyLock};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
+use astynomux_client::theme::FrameRole;
+use serde::Deserialize;
 
 use crate::{
-    api::{API_VERSION, FRAME_ROLES},
+    api::{API_VERSION, Permission},
+    catalog::files,
     runtime,
     window_config::{DEFAULT_JSON, open_root, write_generated},
 };
 
+const METHODS_START: &str = "<!-- astynomux:methods -->\n";
+const METHODS_END: &str = "\n<!-- /astynomux:methods -->";
+
+fn live_methods() -> Result<&'static str> {
+    static METHODS: LazyLock<Result<String>> = LazyLock::new(runtime::api_methods);
+    METHODS
+        .as_deref()
+        .map_err(|e| anyhow::anyhow!("describing the installed JavaScript API: {e:#}"))
+}
+
+pub(crate) struct Signature {
+    pub(crate) params: String,
+    pub(crate) required: usize,
+    pub(crate) permission: Option<Permission>,
+}
+
+pub(crate) struct ApiReference(BTreeMap<String, BTreeMap<String, Signature>>);
+
+impl ApiReference {
+    pub(crate) fn load(root: &Path) -> Result<Self> {
+        let live = live_methods()?;
+        // A first-ever `check` needs no startup, config writer or network.
+        match fs::symlink_metadata(root) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Self::parse(live),
+            result => {
+                result?;
+            }
+        }
+        let root = open_root(root)?;
+        let text = match files::text(&root, "AGENTS.md".as_ref(), 128 * 1024) {
+            Ok(text) => text,
+            Err(e)
+                if e.downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+            {
+                return Self::parse(live);
+            }
+            Err(e) => return Err(e.context("reading AGENTS.md")),
+        };
+        let stale =
+            "AGENTS.md does not match the installed API; start the desktop to regenerate it";
+        let methods = text
+            .split_once(METHODS_START)
+            .and_then(|(_, rest)| rest.split_once(METHODS_END))
+            .map(|(methods, _)| methods)
+            .context(stale)?;
+        ensure!(methods == live, "{stale}");
+        Self::parse(methods)
+    }
+
+    fn parse(methods: &str) -> Result<Self> {
+        let mut groups = BTreeMap::<String, BTreeMap<String, Signature>>::new();
+        for line in methods.lines() {
+            let (path, tail) = line
+                .strip_prefix("- `api.")
+                .and_then(|l| l.split_once('('))
+                .context("invalid generated API path")?;
+            let (group, name) = path
+                .split_once('.')
+                .context("missing generated API namespace")?;
+            let (params, summary) = tail
+                .split_once(")` — ")
+                .context("invalid generated API signature")?;
+            let permission = summary
+                .strip_prefix("[permission: ")
+                .map(|s| -> Result<_> {
+                    let (name, _) = s.split_once("] ").context("invalid generated permission")?;
+                    Ok(Permission::deserialize(
+                        serde::de::value::StrDeserializer::<serde::de::value::Error>::new(name),
+                    )?)
+                })
+                .transpose()?;
+            groups.entry(group.into()).or_default().insert(
+                name.into(),
+                Signature {
+                    params: params.into(),
+                    required: params
+                        .split(',')
+                        .filter(|p| !p.is_empty() && !p.ends_with('?'))
+                        .count(),
+                    permission,
+                },
+            );
+        }
+        Ok(Self(groups))
+    }
+
+    pub(crate) fn method(&self, group: &str, name: &str) -> Option<&Signature> {
+        self.0.get(group)?.get(name)
+    }
+}
+
 pub(crate) fn write_reference(root: &Path) -> Result<()> {
     let root = open_root(root)?;
-    let methods = runtime::api_methods().context("describing the installed JavaScript API")?;
+    let methods = live_methods()?;
     let text = format!(
         r#"# Astynomux desktop configuration · API v{API_VERSION}
 
@@ -22,7 +117,9 @@ This directory belongs to the desktop client. Edit layouts and mods here, not th
 1. Clone a layout to a new slug before editing it, e.g. clone `default` to `my-desk` in the desktop, then edit `layouts/my-desk.json`. Clone reads bundled bytes for shipped assets. Do not edit `layouts/default.json` or a shipped mod in place; updates may replace them.
 2. Associate `layouts/*.json` with the config-root `layout-v1.schema.json` in your editor, or validate the file against that schema as a separate input. Keep all fields in the example below. Do **not** add `$schema` or unknown fields. A layout is at most 16 KiB; `panels` has 0–128 distinct entries. Both `layouts/` and `mods/` allow at most 128 directory entries.
 3. Choose `sidebar` (left/right), `tabs` (top/bottom), and `pane_grid.axis` (row/column). `pane_grid.order` must include `grid`, `panels`, and `browser` exactly once. The grid is the live session/task surface; browser is the optional preview. To tile an installed plugin pane in the grid, set `pane_grid.panes` to e.g. `["agent-status.board"]`. In `panels`, name dock entries in display order, e.g. `mod:notes.summary` for `mods/notes.js` or `desk.summary` for an installed package. `*` expands remaining enabled mod panels. An empty dock collapses.
-4. Select the layout in the desktop or save `{{"layout":"my-desk"}}` in `window.json` here. Edits to the active layout reload on save. If an edit fails validation, the last working screen stays visible; read the desktop's diagnostic, fix the file and save again.
+4. Select the layout in the desktop or save `{{"layout":"my-desk"}}` in `window.json` here. Edits to the active layout reload on save. An invalid edit does not replace the working screen. On startup the desktop uses the last working layout, or the shipped default if none is available. The diagnostic identifies the file, line and problem. Fix and save the file, or use the desktop's revert action to restore the working version.
+
+To add a live board above or below the session grid, use `pane_grid.agent_board` (`"above"`, `"below"`, or `"hidden"`; hidden by default). Clone `layouts/kanban.json` for a working example. Cards use the normalized daemon subscription, not harness hooks. Enable `mods/longest-waiting.js` for a palette command and an Attention menu; clone it before editing.
 
 Shipped default layout:
 
@@ -34,22 +131,30 @@ Shipped default layout:
 
 Create `mods/<slug>.js` or clone an existing mod to a new filename first. A new mod is disabled until you enable it in the desktop. Enabled mods reload on save with fresh JS state and registrations. A disabled mod does not execute. Ordinary installed standalone `plugins/<slug>.js` files also reload on save; explicitly reload manifest-based packages. To try a live native pane, install `examples/agent-status.js` with Settings → Plugins, then enable it. A mod is a standalone UTF-8 script (max 256 KiB); no manifest, imports, exec or network permissions. Use relative paths above only when **editing config**: JS has no filesystem API.
 
+Run `astynomux [--config PATH] check FILE`, or choose **Check <file>** in the desktop command palette. Use the same config path as the desktop for its generated API reference and known pane/panel providers. Check does not execute the mod or grant permissions. Exit status zero means the file passed; otherwise the command prints file-and-line diagnostics. The host checks the same rules before applying or reloading a candidate. If an enabled mod fails validation, its last working version remains active, including across restart when a working copy is available. The broken edit stays on disk until you fix it or choose revert.
+
 Slugs and local registration IDs match `[a-z][a-z0-9-]{{0,47}}`, excluding `con`, `prn`, `aux`, `nul`, `com1`–`com9`, `lpt1`–`lpt9`. Each ID must be unique within its registration kind. Titles and button labels must be nonblank, free of control characters, and at most 160 UTF-8 bytes. Register during top-level initialization. References can point forward within the same instance; unresolved references, duplicate menu commands or conflicting shortcuts prevent activation. Menus, buttons and shortcuts never name shell actions or another owner's command.
 
-For example, a mod can expose one command via a menu:
+Install `examples/session-pulse.js` the same way to try commands, sidebar panels and status. Edit its installed copy under `plugins/` to reload it. Registered commands appear in Commands and Menus; a custom menu groups local command IDs. Change defaults in Settings → Plugins, not in the shipped script. Undocked installed panels appear in the session sidebar; status values appear in both the app and pane footers.
+
+For example, one command can update both slots, with an optional shortcut:
 
 ```js
 let count = 0;
+api.panels.register("summary", "Summary", {{type: "text", text: "Not counted"}});
 api.status.register("count", "Count", "0");
-api.commands.register("increment", "Increment", () => api.status.set("count", String(++count)));
-api.menus.register("counter", "Counter", ["increment"]);
+api.commands.register("increment", "Increment", () => {{
+  api.status.set("count", String(++count));
+  api.panels.set("summary", {{type: "text", text: "Counted " + count}});
+}});
+api.keys.bind("ctrl-alt-i", "increment");
 ```
 
 ## Live JavaScript surface
 
-`api.version` is {API_VERSION}. All calls and callbacks are synchronous. The host validates JSON before publishing; only data, not guest JS, reaches the renderer.
+`api.version` is {API_VERSION}. All calls and callbacks are synchronous. Use direct, statically named calls such as `api.panels.set(...)`. A quoted literal property is also fine; do not alias, destructure or compute API paths. The API is a lexical binding, not a property of the global object. Dynamic code generation (`eval` and function constructors) and imports are not available. The host validates JSON before publishing; only data, not guest JS, reaches the renderer.
 
-{methods}
+{METHODS_START}{methods}{METHODS_END}
 
 ### View tree v1 and themes
 
@@ -63,13 +168,15 @@ Pass a plain JSON object in one of these forms (no extra fields):
 
 A tree has at most 16 levels and 256 nodes. No HTML, scripts or resources are resolved. Use `set` on an existing static pane, panel or status ID. Themes accept only these frame roles: {roles}. They do not override terminal colors or consent UI.
 
-For a callback-driven pane, use `api.panes.registerRenderer("board", "Board", 1, () => tree)`. The numeric tree version is separate from the plugin manifest version; unsupported versions are rejected at registration. Reduce events into closure state; return a complete v1 tree synchronously, without host calls. The worker calls each renderer once after initialization, then after successful subscribed events, local commands and due timers. The renderers share one JS time budget equally, with separate interrupts. A throw, timeout or invalid result replaces only that pane with a host error. The next refresh tries it again. Painting uses immutable native data and never calls the renderer.
+For a callback-driven pane, use `api.panes.registerRenderer("board", "Board", 1, () => tree)`. The numeric tree version is separate from the plugin manifest version; unsupported versions are rejected at registration. Reduce events into closure state; return a complete v1 tree synchronously, without host calls. The worker calls each renderer once after initialization, then after successful subscribed events, local commands and due timers. The renderers share one JS time budget equally, with separate interrupts. A throw, timeout or invalid result leaves that pane in an error state, without repeatedly running its broken renderer. Edit the plugin, run **Check** on the repaired file, then reload. A check cannot predict every runtime failure; another bad render blocks reapplication again. Painting uses immutable native data and never calls the renderer.
 
 ### Reduce daemon state frames
 
 Register an event subscriber at initialization. Key your cache by `(session, pane)`. For `subscribed`, **replace** the entire cache from `states` (even if empty). For `agent_event`, upsert `event`; for `agent_cleared`, remove its `session,pane`; for `disconnected`, invalidate your cut until the next snapshot. `disconnected` may arrive first. No historical replay, raw shell output, outgoing daemon calls, harness access or synthetic idle events.
 
 Each state record has `session`, `pane`, `previous` (nullable), `state`, `timestamp_ms`, `source`, `confidence`, and optional `detail`. IDs and epoch milliseconds arrive as decimal **strings**. States are `working`, `waiting_for_input`, `done`, `blocked`, `error`; absence means unknown. Source is open-ended; confidence is `high` or `low`. An observation time is not a unique cursor.
+
+Window selection is separate from daemon state: a session tab has a local pane selection, which can be null until its grid resolves. A plugin pane replacing the session, or an unavailable workspace, has no selected session. Use `api.workspace.subscribeSelection` to join this local selection to daemon records. Neither hooks nor timers nor renderers can navigate. `focusSession` from a successful user command selects only an existing session/pane in the current window; it never creates a session or sends terminal input.
 
 ### Authority and limits
 
@@ -80,7 +187,7 @@ Each state record has `session`, `pane`, `previous` (nullable), `state`, `timest
 - Exec takes 1–64 argv strings (16 KiB combined, no NULs); stdin and combined stdout/stderr each at most 64 KiB. Exec alone allows only `["git","--version"]` and `["git","hash-object","--stdin"]`. Any other program requires **both** exec and network grants, because native children have the user's OS authority, not a network sandbox. Never grant these to untrusted code.
 "#,
         default = DEFAULT_JSON.trim_end(),
-        roles = FRAME_ROLES.join(", "),
+        roles = FrameRole::NAMES.join(", "),
         heap = runtime::HEAP_LIMIT >> 20,
         stack = runtime::STACK_LIMIT >> 10,
         js = runtime::JS_TIME.as_millis(),
@@ -116,6 +223,25 @@ mod tests {
         drop(file);
         write_reference(root.path()).unwrap();
         assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), original);
+    }
+
+    #[test]
+    fn missing_root_needs_no_writer_and_edited_reference_cannot_grant_authority() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("new-root");
+        let reference = ApiReference::load(&root).unwrap();
+        assert_eq!(
+            reference.method("exec", "run").unwrap().permission,
+            Some(Permission::Exec)
+        );
+        assert!(!root.exists());
+        write_reference(&root).unwrap();
+        let path = root.join("AGENTS.md");
+        let modified = fs::read_to_string(&path)
+            .unwrap()
+            .replace("[permission: exec] ", "");
+        fs::write(path, modified).unwrap();
+        assert!(ApiReference::load(&root).is_err());
     }
 
     #[cfg(unix)]

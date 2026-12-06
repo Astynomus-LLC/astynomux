@@ -7,12 +7,17 @@ mod feed;
 mod reference;
 mod runtime;
 mod service;
+mod shortcuts;
+mod validation;
+mod validation_host;
+pub use validation::check_file;
 pub mod window_config;
 
 pub use api::{
     API_VERSION, CommandMenu, Contributions, Layout, Permission, Status, Surface, Theme, View,
 };
 pub use service::DesktopPlugins;
+pub use shortcuts::Shortcut;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -34,6 +39,8 @@ use window_config::{ConfigFiles, WindowLayouts};
 /// Requests from trusted desktop controls. A rendered control addresses the
 /// instance that produced it, not whichever code now owns the same string ID.
 pub enum Action {
+    Check(PathBuf),
+    Revert(PathBuf),
     Discover,
     Install(PathBuf),
     Enable(String),
@@ -54,12 +61,30 @@ pub enum Action {
         permission: Permission,
         allow: bool,
     },
+    SetShortcut {
+        id: String,
+        generation: u64,
+        command: String,
+        shortcut: Shortcut,
+    },
     Invoke {
         id: String,
         generation: u64,
         command: String,
         args: Value,
     },
+}
+
+/// A local session tab and its selected pane (which may still be resolving).
+pub type Selection = Option<(u64, Option<u64>)>;
+
+/// A one-shot result of a successful, generation-addressed command. Never paint data.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Navigation {
+    pub id: String,
+    pub generation: u64,
+    pub session: u64,
+    pub pane: Option<u64>,
 }
 
 pub struct PluginInfo {
@@ -70,13 +95,23 @@ pub struct PluginInfo {
     pub grants: BTreeSet<Permission>,
     pub generation: u64,
     pub ui: Arc<Contributions>,
+    /// Non-invokable command IDs for fixing a rejected activation in Settings.
+    pub blocked_shortcuts: Arc<BTreeSet<String>>,
     pub error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ValidationNotice {
+    pub path: PathBuf,
+    pub message: String,
+    pub can_revert: bool,
 }
 
 #[derive(Default)]
 pub struct Snapshot {
     pub plugins: BTreeMap<String, PluginInfo>,
     pub window: Arc<WindowLayouts>,
+    pub validation: Vec<ValidationNotice>,
     pub problems: Vec<String>,
     pub feedback: Option<String>,
 }
@@ -100,8 +135,11 @@ impl Script {
 struct Entry {
     script: Script,
     policy: Policy,
+    live_hash: String,
     live: Option<Instance>,
+    shortcuts: shortcuts::Registrations,
     generation: u64,
+    rejected_mod: bool,
     error: Option<String>,
 }
 
@@ -116,6 +154,8 @@ impl Entry {
 
 struct Host {
     catalog: Catalog,
+    recovery: validation::Recovery,
+    providers: Option<validation::layout::Providers>,
     config_dir: PathBuf,
     config: Option<ConfigFiles>,
     layout_problems: Vec<String>,
@@ -124,6 +164,7 @@ struct Host {
     entries: BTreeMap<String, Entry>,
     cut: AgentCut,
     roster: Option<Vec<RunningPane>>,
+    selection: Selection,
     serial: u64,
     problems: Vec<String>,
     feedback: Option<String>,
@@ -131,9 +172,12 @@ struct Host {
 }
 
 impl Host {
-    fn open(config_dir: &Path) -> Result<Self> {
+    fn open(config_dir: &Path, selection: Selection) -> Result<Self> {
+        let catalog = Catalog::open(config_dir)?;
         let mut host = Self {
-            catalog: Catalog::open(config_dir)?,
+            recovery: validation::Recovery::open(catalog.control())?,
+            providers: None,
+            catalog,
             config_dir: config_dir.to_owned(),
             config: None,
             layout_problems: Vec::new(),
@@ -142,14 +186,15 @@ impl Host {
             entries: BTreeMap::new(),
             cut: AgentCut::default(),
             roster: None,
+            selection,
             serial: 0,
             problems: Vec::new(),
             feedback: None,
             empty: Arc::default(),
         };
+        host.write_reference();
         host.discover(None)?;
         host.refresh_config();
-        host.write_reference();
         Ok(host)
     }
 
@@ -184,10 +229,7 @@ impl Host {
                 }
             }
         }
-        let config = self.config.as_mut().unwrap();
-        if layouts || opened {
-            self.layout_problems = config.refresh_layouts();
-        }
+        let config = self.config.as_ref().unwrap();
         if mods || opened {
             let scan = config.scan_mods();
             self.mod_problems.clear();
@@ -195,6 +237,10 @@ impl Host {
                 self.mod_problems.push(format!("Mod discovery: {error:#}"));
                 return Err(error);
             }
+        }
+        self.sync_providers()?;
+        if layouts || opened {
+            self.layout_problems = self.config.as_mut().unwrap().refresh_layouts();
         }
         Ok(())
     }
@@ -205,6 +251,11 @@ impl Host {
         force_mod: Option<&str>,
     ) -> Result<()> {
         self.mod_problems = scan.problems;
+        for slug in self.entries.keys().filter_map(|id| id.strip_prefix("mod:")) {
+            if !scan.files.contains_key(slug) {
+                self.recovery.forget_mod(slug)?;
+            }
+        }
         self.entries.retain(|id, _| {
             id.strip_prefix("mod:")
                 .is_none_or(|slug| scan.files.contains_key(slug))
@@ -213,17 +264,32 @@ impl Host {
             .reconcile_mods(|slug| scan.files.contains_key(slug))?;
         for (slug, source) in scan.files {
             let id = format!("mod:{slug}");
-            let source = source.map_err(|e| format!("{e:#}"));
+            let path = self.config_dir.join("mods").join(format!("{slug}.js"));
+            let source = source.map_err(|e| format!("{}:1: {e:#}", path.display()));
             let enabled = self.catalog.mod_enabled(&slug);
-            let runnable = enabled && source.is_ok();
             if let Some(entry) = self.entries.get_mut(&id) {
                 if force_mod != Some(&id)
                     && matches!(&entry.script, Script::Mod(old) if old == &source)
+                    && !(entry.rejected_mod
+                        && source.as_ref().is_ok_and(|s| {
+                            self.recovery
+                                .admitted(&entry.key(&id), &validation::digest(s.as_bytes()))
+                                .unwrap_or(false)
+                        }))
                 {
                     continue;
                 }
                 entry.script = Script::Mod(source);
                 entry.error = None;
+                entry.rejected_mod = false;
+                if force_mod.is_none()
+                    && entry.live.is_some()
+                    && entry
+                        .source()
+                        .is_ok_and(|s| validation::digest(s.as_bytes()) == entry.live_hash)
+                {
+                    continue;
+                }
             } else {
                 self.entries.insert(
                     id.clone(),
@@ -233,14 +299,17 @@ impl Host {
                             enabled,
                             grants: BTreeSet::new(),
                         },
+                        live_hash: String::new(),
+                        rejected_mod: false,
                         live: None,
+                        shortcuts: Default::default(),
                         generation: 0,
                         error: None,
                     },
                 );
             }
-            if runnable && let Err(error) = self.activate(&id) {
-                self.entries.get_mut(&id).unwrap().error = Some(format!("{error:#}"));
+            if enabled && let Err(error) = self.activate(&id, force_mod == Some(&id)) {
+                self.recover_mod(&id, error);
             }
         }
         Ok(())
@@ -268,6 +337,7 @@ impl Host {
         self.entries
             .retain(|id, e| matches!(e.script, Script::Mod(_)) || found.packages.contains_key(id));
         let mut start = Vec::new();
+        let mut retry = None;
         for (id, package) in found.packages {
             let policy = self.catalog.policy(&package);
             if force != Some(id.as_str()) && self.entries.get(&id).is_some_and(|old| {
@@ -276,9 +346,30 @@ impl Host {
             }) {
                 continue;
             }
+            // Keep a quarantined standalone's error pane and working siblings.
+            // Never keep a manifest VM across a code or consent change.
+            if policy.enabled
+                && self
+                    .entries
+                    .get(&id)
+                    .is_some_and(|e| e.live.is_some() && e.policy == policy &&
+                        (package.relative_path.components().count() == 1 ||
+                         matches!(&e.script, Script::Installed(p) if p.fingerprint == package.fingerprint)))
+                && let Err(error) = self.recovery.admitted(
+                    &Path::new("plugins").join(&package.relative_path),
+                    &validation::digest(package.source.as_bytes()),
+                )
+            {
+                self.entries.get_mut(&id).unwrap().error = Some(format!("{error:#}"));
+                continue;
+            }
             self.serial += 1;
             if policy.enabled {
-                start.push(id.clone());
+                if force == Some(id.as_str()) {
+                    retry = force;
+                } else {
+                    start.push(id.clone());
+                }
             }
             self.entries.insert(
                 id,
@@ -286,14 +377,19 @@ impl Host {
                     script: Script::Installed(package),
                     policy,
                     live: None,
+                    live_hash: String::new(),
+                    rejected_mod: false,
+                    shortcuts: Default::default(),
                     generation: self.serial,
                     error: None,
                 },
             );
         }
-        for id in start {
-            if let Err(error) = self.activate(&id) {
-                self.entries.get_mut(&id).unwrap().error = Some(format!("{error:#}"));
+        // A forced reload may also retire a changed incumbent in this scan.
+        // Restore other owners before offering the requested plugin unused keys.
+        for id in start.iter().map(String::as_str).chain(retry) {
+            if let Err(error) = self.activate(id, force == Some(id)) {
+                self.entries.get_mut(id).unwrap().error = Some(format!("{error:#}"));
             }
         }
         Ok(())
@@ -305,8 +401,29 @@ impl Host {
             .with_context(|| format!("No installed plugin: {id}"))
     }
 
-    fn activate(&mut self, id: &str) -> Result<()> {
+    fn activate(&mut self, id: &str, claim_unused_shortcuts: bool) -> Result<()> {
+        if self.entry(id)?.live.is_none() {
+            self.entries.get_mut(id).unwrap().shortcuts = Default::default();
+        }
         let entry = self.entry(id)?;
+        let key = entry.key(id);
+        let path = self.config_dir.join(&key);
+        let text = entry.source()?;
+        let hash = validation::digest(text.as_bytes());
+        let repair = self
+            .recovery
+            .admitted(&key, &hash)
+            .with_context(|| format!("{}:1", path.display()))?;
+        let none = BTreeSet::new();
+        validation::validate_script(
+            &self.config_dir,
+            &path,
+            text,
+            match &entry.script {
+                Script::Installed(p) => &p.permissions,
+                Script::Mod(_) => &none,
+            },
+        )?;
         let (source, broker, staged) = match &entry.script {
             Script::Installed(p) => (
                 p.source.as_str(),
@@ -327,19 +444,8 @@ impl Host {
                 (source, broker, Some(commit))
             }
         };
-        let mut instance = Instance::load(source, broker).with_context(|| format!("Load {id}"))?;
-        let ui = instance.contributions();
-        for (other_id, other) in &self.entries {
-            if other_id != id
-                && let Some(live) = &other.live
-            {
-                let occupied = live.contributions();
-                if let Some(chord) = ui.keys.keys().find(|key| occupied.keys.contains_key(*key)) {
-                    anyhow::bail!("Shortcut {chord} already belongs to {other_id}");
-                }
-            }
-        }
-        drop(ui);
+        let mut instance = Instance::load(&path, source, broker)?;
+        let shortcuts = self.activation_shortcuts(id, &mut instance, claim_unused_shortcuts)?;
         if instance.has_hooks()
             && let Some(frame) = self.cut.snapshot()
         {
@@ -352,14 +458,47 @@ impl Host {
                 .roster(&feed::roster(rows))
                 .context("Initial running pane roster")?;
         }
-        if let Some(commit) = staged {
-            // Nothing can invoke either VM between this atomic file replace
-            // and publication; failed candidates never write to the old store.
-            commit().context("Committing mod storage")?;
-            self.serial += 1;
-            self.entries.get_mut(id).unwrap().generation = self.serial;
+        if instance.has_selection_hooks() {
+            instance
+                .selection(self.selection)
+                .context("Initial window selection")?;
         }
-        self.entries.get_mut(id).unwrap().live = Some(instance);
+        // Reserve before publication. A failed persistence operation must not
+        // start a new command target or commit a refused mod's staged store.
+        let fault = instance.take_render_failure();
+        if let Some(message) = &fault {
+            self.recovery.record(&key, &hash, message)?;
+        }
+        let entry = &self.entries[id];
+        let backup = match (fault.is_none(), id.strip_prefix("mod:")) {
+            (true, Some(slug)) => Some((slug, entry.source()?)),
+            _ => None,
+        };
+        let is_mod = staged.is_some();
+        self.recovery.with_working_mod(backup, || {
+            self.catalog
+                .publish_shortcuts(id, None, Some(&instance.contributions().keys))?;
+            if let Some(commit) = staged {
+                commit().context("Committing mod storage")?;
+            }
+            Ok(())
+        })?;
+        let entry = self.entries.get_mut(id).unwrap();
+        if is_mod {
+            self.serial += 1;
+            entry.generation = self.serial;
+        }
+        entry.live_hash = hash;
+        entry.shortcuts = shortcuts;
+        entry.live = Some(instance);
+        if repair
+            && fault.is_none()
+            && let Err(e) = self.recovery.applied(&key, &entry.live_hash)
+        {
+            entry.error = Some(format!(
+                "Repair is running; failed to clear the renderer quarantine: {e:#}"
+            ));
+        }
         Ok(())
     }
 
@@ -377,17 +516,24 @@ impl Host {
 
     /// Use the exact bytes whose policy was reviewed. Re-scanning here would
     /// open a second code-selection race and could run initialization twice.
-    fn apply_policy(&mut self, id: &str, policy: Policy) -> Result<()> {
+    fn apply_policy(
+        &mut self,
+        id: &str,
+        policy: Policy,
+        claim_unused_shortcuts: bool,
+    ) -> Result<()> {
         let entry = self.entries.get_mut(id).unwrap();
         if entry.policy != policy {
             self.serial += 1;
             entry.generation = self.serial;
             entry.live = None;
+            entry.shortcuts = Default::default();
             entry.error = None;
             entry.policy = policy;
             if entry.policy.enabled
-                && let Err(error) = self.activate(id)
+                && let Err(error) = self.activate(id, claim_unused_shortcuts)
             {
+                self.entries.get_mut(id).unwrap().rejected_mod = id.starts_with("mod:");
                 self.entries.get_mut(id).unwrap().error = Some(format!("{error:#}"));
                 return Err(error);
             }
@@ -404,18 +550,53 @@ impl Host {
         let entry = self.entries.get_mut(id).unwrap();
         entry.live = None;
         entry.generation = self.serial;
+        entry.rejected_mod = false;
         entry.error = Some(format!(
             "Plugin stopped: could not persist policy: {error:#}"
         ));
         error
     }
 
-    fn apply(&mut self, action: Action) -> Result<String> {
-        match action {
+    fn apply(&mut self, action: Action) -> Result<(String, Option<Navigation>)> {
+        let inventory = !matches!(action, Action::Invoke { .. } | Action::Check(_));
+        let result = self.apply_action(action);
+        if inventory {
+            self.sync_providers()?;
+        }
+        result
+    }
+
+    fn apply_action(&mut self, action: Action) -> Result<(String, Option<Navigation>)> {
+        let mut navigation = None;
+        let feedback = match action {
+            Action::Check(path) => self.check(&path),
+            Action::Revert(path) => self.revert(&path),
             Action::Discover => {
                 self.discover(None)?;
                 self.refresh_config();
                 Ok(format!("Discovered {} plugin(s)", self.entries.len()))
+            }
+            Action::Install(path)
+                if !path.is_dir()
+                    && (path.extension().is_some_and(|e| e == "json")
+                        || (path.extension().is_some_and(|e| e == "js")
+                            && path
+                                .parent()
+                                .and_then(Path::file_name)
+                                .is_some_and(|s| s == "mods"))) =>
+            {
+                let layout = path.extension().is_some_and(|e| e == "json");
+                // Clear a removed mod's old enable preference before publishing a new file.
+                self.scan_config(false, !layout, None)?;
+                let config = self.config.as_mut().context("Window config unavailable")?;
+                let slug = config.install_file(&path, layout)?;
+                if layout {
+                    config.select_layout(&slug)?;
+                    Ok(format!("Installed and selected layout {slug}"))
+                } else {
+                    self.scan_config(false, true, None)?;
+                    Ok(format!("Installed mod:{slug} · disabled"))
+                }
             }
             Action::Install(path) => {
                 let installed = self.catalog.install(&path);
@@ -425,6 +606,7 @@ impl Host {
                 Ok(format!("Installed {id} · disabled"))
             }
             Action::SelectLayout(name) => {
+                self.sync_providers()?;
                 self.config
                     .as_mut()
                     .context("Window config unavailable")?
@@ -488,6 +670,7 @@ impl Host {
                 self.apply_policy(
                     &id,
                     self.catalog.policy(self.entries[&id].script.package()?),
+                    false,
                 )?;
                 Ok(format!(
                     "{} {} for {id}",
@@ -495,6 +678,12 @@ impl Host {
                     permission.as_str()
                 ))
             }
+            Action::SetShortcut {
+                id,
+                generation,
+                command,
+                shortcut,
+            } => self.set_shortcut(&id, generation, &command, shortcut),
             Action::Invoke {
                 id,
                 generation,
@@ -514,18 +703,26 @@ impl Host {
                     instance.contributions().commands.contains_key(&command),
                     "Unknown local command: {command}"
                 );
-                let result = instance
+                let (result, focus) = instance
                     .invoke(&command, &args)
                     .with_context(|| format!("{id}.{command}"))?;
+                entry.record_render_failure(&self.recovery, &id)?;
                 // Feedback is visible only in trusted management chrome. Do not log command args or results.
                 let mut message = format!("{id}.{command}: {result}");
                 if message.len() > 2048 {
                     message.truncate(message.floor_char_boundary(2048));
                     message.push('…');
                 }
+                navigation = focus.map(|(session, pane)| Navigation {
+                    id,
+                    generation,
+                    session,
+                    pane,
+                });
                 Ok(message)
             }
-        }
+        }?;
+        Ok((feedback, navigation))
     }
 
     fn enable(&mut self, id: &str, enabled: bool) -> Result<String> {
@@ -557,22 +754,25 @@ impl Host {
                 .map_err(|error| self.policy_failed(id, error))?;
             self.catalog.policy(self.entries[id].script.package()?)
         };
-        self.apply_policy(id, policy)?;
+        self.apply_policy(id, policy, enabled)?;
         Ok(format!(
             "{} {id}",
             if enabled { "Enabled" } else { "Disabled" }
         ))
     }
 
-    fn dispatch(&mut self, action: Action) {
-        self.feedback = Some(
-            self.apply(action)
-                .unwrap_or_else(|e| format!("Error: {e:#}")),
-        );
+    fn dispatch(&mut self, action: Action) -> Option<Navigation> {
+        let (feedback, navigation) = self
+            .apply(action)
+            .unwrap_or_else(|e| (format!("Error: {e:#}"), None));
+        self.feedback = Some(feedback);
+        navigation
     }
 
     fn snapshot(&self) -> Snapshot {
+        let validation = self.validation_notices();
         Snapshot {
+            validation,
             window: self
                 .config
                 .as_ref()
@@ -623,6 +823,7 @@ impl Host {
                                 .live
                                 .as_ref()
                                 .map_or_else(|| self.empty.clone(), Instance::contributions),
+                            blocked_shortcuts: e.shortcuts.blocked.clone(),
                             error: e.problem().map(str::to_owned),
                         },
                     )
@@ -666,6 +867,18 @@ impl Host {
         self.callbacks(|instance| instance.has_roster_hooks().then(|| instance.roster(&json)))
     }
 
+    fn select(&mut self, selection: Selection) -> bool {
+        if self.selection == selection {
+            return false;
+        }
+        self.selection = selection;
+        self.callbacks(|instance| {
+            instance
+                .has_selection_hooks()
+                .then(|| instance.selection(selection))
+        })
+    }
+
     fn tick(&mut self, now: Instant) -> bool {
         self.callbacks(|instance| {
             instance
@@ -679,7 +892,8 @@ impl Host {
     /// broken timer, miss events silently, or tear down other plugins. No retries.
     fn callbacks(&mut self, mut run: impl FnMut(&mut Instance) -> Option<Result<()>>) -> bool {
         let mut repaint = false;
-        for entry in self.entries.values_mut() {
+        let before = self.serial;
+        for (id, entry) in &mut self.entries {
             let Some(instance) = entry.live.as_mut() else {
                 continue;
             };
@@ -689,12 +903,24 @@ impl Host {
                     self.serial += 1;
                     entry.generation = self.serial;
                     entry.live = None;
+                    entry.rejected_mod = false;
                     entry.error = Some(format!("Plugin callback stopped: {error:#}"));
                     repaint = true;
                 }
-                Some(Ok(())) => repaint |= !Arc::ptr_eq(&old, &instance.contributions()),
+                Some(Ok(())) => {
+                    repaint |= !Arc::ptr_eq(&old, &instance.contributions());
+                    if let Err(error) = entry.record_render_failure(&self.recovery, id) {
+                        entry.error = Some(format!("{error:#}"));
+                    }
+                }
                 None => {}
             }
+        }
+        if self.serial != before
+            && let Err(error) = self.sync_providers()
+        {
+            self.problems
+                .push(format!("Updating provider inventory: {error:#}"));
         }
         repaint
     }

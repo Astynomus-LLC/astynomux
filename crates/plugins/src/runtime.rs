@@ -9,6 +9,7 @@ use rquickjs::context::intrinsic;
 use rquickjs::{Context, Ctx, Error as JsError, Exception, Function, Persistent, Runtime};
 use serde_json::Value;
 
+use crate::Selection;
 use crate::api::{API_VERSION, Contributions, View};
 use crate::broker::Broker;
 
@@ -39,8 +40,12 @@ struct State {
     ui: Arc<Contributions>,
     commands: BTreeMap<String, Callback>,
     renderers: Vec<(String, Callback)>,
+    render_failure: Option<String>,
     hooks: Vec<Callback>,
     roster_hooks: Vec<Callback>,
+    selection_hooks: Vec<Callback>,
+    // None outside a user command. The inner selection is committed only on success.
+    command_focus: Option<Selection>,
     timers: Vec<Timer>,
 }
 
@@ -58,6 +63,24 @@ impl State {
         data: &str,
         cb: Option<Callback>,
     ) -> Result<()> {
+        if op == "focus" {
+            let request = self
+                .command_focus
+                .as_mut()
+                .ok_or_else(|| anyhow!("focusSession requires a user command"))?;
+            let decimal = |s: &str| -> Result<u64> {
+                ensure!(
+                    s.bytes().all(|b| b.is_ascii_digit()),
+                    "expected decimal string IDs"
+                );
+                s.parse().map_err(|_| anyhow!("expected decimal u64 IDs"))
+            };
+            *request = Some((
+                decimal(&id)?,
+                (!title.is_empty()).then(|| decimal(title)).transpose()?,
+            ));
+            return Ok(());
+        }
         if let Some(kind) = op.strip_suffix(".set") {
             ensure!(
                 kind != "pane" || !self.renderers.iter().any(|(pane, _)| pane == &id),
@@ -80,17 +103,18 @@ impl State {
                 Arc::make_mut(&mut self.ui).register("command", &id, title, Value::Null)?;
                 self.commands.insert(id, callback);
             }
-            "event" | "roster" => {
+            "event" | "roster" | "selection" => {
                 ensure!(
-                    self.hooks.len() + self.roster_hooks.len() < MAX_HOOKS,
+                    self.hooks.len() + self.roster_hooks.len() + self.selection_hooks.len()
+                        < MAX_HOOKS,
                     "too many event hooks"
                 );
-                let hooks = if op == "event" {
-                    &mut self.hooks
-                } else {
-                    &mut self.roster_hooks
-                };
-                hooks.push(callback()?);
+                match op {
+                    "event" => &mut self.hooks,
+                    "roster" => &mut self.roster_hooks,
+                    _ => &mut self.selection_hooks,
+                }
+                .push(callback()?);
             }
             "timer" => {
                 ensure!(self.timers.len() < MAX_TIMERS, "too many timers");
@@ -197,6 +221,7 @@ pub(crate) struct Instance {
     describe: Callback,
     meter: Rc<Meter>,
     context: Context,
+    source_path: std::path::PathBuf,
 }
 
 fn install<'js>(
@@ -244,7 +269,9 @@ fn install<'js>(
         },
     )?;
     let init: Function = ctx.eval(API_JS)?;
-    init.call((change, io, API_VERSION))
+    let describe = init.call((change, io, API_VERSION))?;
+    ctx.eval::<(), _>("const api = globalThis.api; delete globalThis.api;")?;
+    Ok(describe)
 }
 
 /// Run only our bootstrap (no guest source or broker) to describe its installed API.
@@ -257,21 +284,27 @@ pub(super) fn api_methods() -> Result<String> {
     })
 }
 
+// The check compiler and the active VM have identical parser features, strict
+// global script semantics and resource limits. Neither has a module loader.
+pub(crate) fn guest_context() -> rquickjs::Result<(Runtime, Context)> {
+    let rt = Runtime::new()?;
+    rt.set_memory_limit(HEAP_LIMIT);
+    rt.set_max_stack_size(STACK_LIMIT);
+    // No standard IO, shared memory/Atomics.wait, WeakRef finalizers or Proxy.
+    let context = Context::custom::<(
+        intrinsic::Eval,
+        intrinsic::Json,
+        intrinsic::MapSet,
+        intrinsic::RegExpCompiler,
+        intrinsic::RegExp,
+        intrinsic::Promise,
+    )>(&rt)?;
+    Ok((rt, context))
+}
+
 impl Instance {
-    pub(crate) fn load(source: &str, broker: Broker) -> Result<Self> {
-        let rt = Runtime::new()?;
-        rt.set_memory_limit(HEAP_LIMIT);
-        rt.set_max_stack_size(STACK_LIMIT);
-        // No module resolver/loader, standard IO helpers, shared memory/Atomics.wait,
-        // WeakRef finalizers or Proxy traps. Script evaluation only uses this context.
-        let context = Context::custom::<(
-            intrinsic::Eval,
-            intrinsic::Json,
-            intrinsic::MapSet,
-            intrinsic::RegExpCompiler,
-            intrinsic::RegExp,
-            intrinsic::Promise,
-        )>(&rt)?;
+    pub(crate) fn load(path: &std::path::Path, source: &str, broker: Broker) -> Result<Self> {
+        let (rt, context) = guest_context()?;
         let meter = Rc::new(Meter::new());
         let interrupt = meter.clone();
         rt.set_interrupt_handler(Some(Box::new(move || interrupt.failure().is_some())));
@@ -286,8 +319,11 @@ impl Instance {
             describe,
             meter,
             context,
+            source_path: path.to_owned(),
         };
-        instance.turn(|ctx| ctx.eval::<(), _>(source))?;
+        let mut options = rquickjs::context::EvalOptions::default();
+        options.filename = Some("astynomux-guest".into());
+        instance.turn(|ctx| ctx.eval_with_options::<(), _>(source, options))?;
         {
             let mut state = instance.state.borrow_mut();
             state.ui.validate()?;
@@ -321,11 +357,26 @@ impl Instance {
                 });
                 // The JS reporter bounds the data and never invokes guest getters. Strip
                 // control characters so an error can be displayed on one line in the shell.
+                let (stack, message) = message.split_once('\0').unwrap_or(("", &message));
+                let line = stack
+                    .lines()
+                    .find_map(|frame| {
+                        let (_, suffix) = frame.split_once("astynomux-guest:")?;
+                        suffix
+                            .split(|c: char| !c.is_ascii_digit())
+                            .next()?
+                            .parse::<usize>()
+                            .ok()
+                    })
+                    .unwrap_or(1);
                 let message: String = message
                     .chars()
                     .map(|c| if c.is_control() { ' ' } else { c })
                     .collect();
-                bail!("plugin error: {message}");
+                bail!(
+                    "{}:{line}: plugin error: {message}",
+                    self.source_path.display()
+                );
             }
             Ok(result?)
         });
@@ -349,13 +400,25 @@ impl Instance {
         let budget = JS_TIME / count as u32;
         self.meter.rendering.set(true);
         for i in 0..count {
-            let callback = self.state.borrow().renderers[i].1.clone();
+            let callback = {
+                let state = self.state.borrow();
+                let (id, callback) = &state.renderers[i];
+                if matches!(state.ui.panes[id].view, View::RenderError { .. }) {
+                    continue;
+                }
+                callback.clone()
+            };
             let json =
                 self.budgeted_turn(budget, |ctx| callback.restore(ctx)?.call::<_, String>(()));
             self.meter.asynchronous.set(false);
 
             let mut state = self.state.borrow_mut();
-            let State { renderers, ui, .. } = &mut *state;
+            let State {
+                renderers,
+                ui,
+                render_failure,
+                ..
+            } = &mut *state;
             let id = &renderers[i].0;
             let view = json
                 .and_then(|json| View::from_value(decode(&json)?, Some(&ui.commands)))
@@ -367,6 +430,9 @@ impl Instance {
                         .map(|c| if c.is_control() { ' ' } else { c })
                         .collect(),
                 });
+            if let View::RenderError { message } = &view {
+                *render_failure = Some(format!("Pane '{id}' failed to render: {message}"));
+            }
             if ui.panes[id].view != view {
                 Arc::make_mut(ui).panes.get_mut(id).unwrap().view = view;
             }
@@ -374,11 +440,22 @@ impl Instance {
         self.meter.rendering.set(false);
     }
 
+    pub(crate) fn take_render_failure(&self) -> Option<String> {
+        self.state.borrow_mut().render_failure.take()
+    }
+
     pub(crate) fn contributions(&self) -> Arc<Contributions> {
         self.state.borrow().ui.clone()
     }
 
-    pub(crate) fn invoke(&mut self, command: &str, args: &Value) -> Result<Value> {
+    pub(crate) fn set_keys(&mut self, keys: BTreeMap<String, String>) {
+        let mut state = self.state.borrow_mut();
+        if state.ui.keys != keys {
+            Arc::make_mut(&mut state.ui).keys = keys;
+        }
+    }
+
+    pub(crate) fn invoke(&mut self, command: &str, args: &Value) -> Result<(Value, Selection)> {
         let callback = self
             .state
             .borrow()
@@ -386,13 +463,15 @@ impl Instance {
             .get(command)
             .cloned()
             .ok_or_else(|| anyhow!("unknown plugin command"))?;
+        self.state.borrow_mut().command_focus = Some(None);
         let json = self.turn(|ctx| {
             let arg = ctx.json_parse(args.to_string())?;
             callback.restore(ctx)?.call::<_, String>((arg,))
-        })?;
-        let value = decode(&json)?;
+        });
+        let focus = self.state.borrow_mut().command_focus.take().unwrap();
+        let value = decode(&json?)?;
         self.render_panes();
-        Ok(value)
+        Ok((value, focus))
     }
 
     pub(crate) fn has_hooks(&self) -> bool {
@@ -401,6 +480,16 @@ impl Instance {
 
     pub(crate) fn has_roster_hooks(&self) -> bool {
         !self.state.borrow().roster_hooks.is_empty()
+    }
+
+    pub(crate) fn has_selection_hooks(&self) -> bool {
+        !self.state.borrow().selection_hooks.is_empty()
+    }
+
+    pub(crate) fn selection(&mut self, selection: Selection) -> Result<()> {
+        let session = selection.map(|(s, _)| s.to_string());
+        let pane = selection.and_then(|(_, p)| p).map(|p| p.to_string());
+        self.dispatch_hooks(&serde_json::json!([session, pane]), |s| &s.selection_hooks)
     }
 
     pub(crate) fn event(&mut self, frame: &Value) -> Result<()> {

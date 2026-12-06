@@ -5,6 +5,7 @@ use astynomux_client::{
 
 fn snapshot(ids: &[u64]) -> SessionSnapshot {
     SessionSnapshot {
+        daemon_version: astynomux_client::VERSION,
         desktop_policy: None,
         sessions: ids
             .iter()
@@ -290,4 +291,33 @@ fn override_click_targets_the_named_session_even_after_a_roster_refresh() {
     assert!(needs_override(&view, 21, true).unwrap());
     assert!(needs_override(&view, 31, true).is_err());
     assert!(needs_override(&SessionView::Connecting, 21, true).is_err());
+}
+
+#[test]
+fn overview_counts_sessions_not_panes_and_does_not_invent_activity() {
+    use overview::Status;
+
+    let mut cut = snapshot(&[1, 4, 7, 10, 13, 16]);
+    observe(&mut cut, 1, 2, Working, "pi");
+    observe(&mut cut, 1, 3, WaitingForInput, "codex");
+    launch(&mut cut, 4, 5, "/", 1, false);
+    launch(&mut cut, 4, 6, "/", 1, true); // quiet agent in a nonfocused split
+    launch(&mut cut, 7, 8, "/", 1, false);
+    observe(&mut cut, 10, 11, Working, "pi");
+    observe(&mut cut, 13, 14, WaitingForInput, "pi");
+    let sessions = Arc::make_mut(&mut cut.sessions);
+    sessions[2].running = None; // older daemon: unknown does not mean stopped
+    sessions[3].running = Some(false);
+    sessions[4].settlement.settled_at_ms = Some(5);
+    sessions[5].running = Some(false);
+    observe(&mut cut, 20, 21, Blocked, "pi"); // not in this roster
+
+    let rows = entries(&cut);
+    let counts = overview::status_counts(&cut, &rows);
+    assert_eq!(counts[Status::Waiting as usize], 1);
+    assert_eq!(counts[Status::Idle as usize], 1);
+    assert_eq!(counts[Status::Unclassified as usize], 1);
+    assert_eq!(counts[Status::Stopped as usize], 2);
+    assert_eq!(counts[Status::Settled as usize], 1);
+    assert_eq!(counts.iter().sum::<usize>(), 6);
 }

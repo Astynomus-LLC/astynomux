@@ -1,8 +1,7 @@
 use astynomux_client::{Paint, Style};
 
-use crate::chrome::{ANSI, Chrome, TERMINAL_CURSOR as CURSOR, TERMINAL_INK as FOREGROUND};
-
-pub(super) const BACKGROUND: u32 = Chrome::DARK.surface;
+pub(super) use astynomux_client::theme::terminal::BACKGROUND;
+use astynomux_client::theme::terminal::{ANSI, CURSOR, INK as FOREGROUND};
 
 pub(super) const INVERSE: u16 = 1;
 pub(super) const BOLD: u16 = 2;

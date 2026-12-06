@@ -22,7 +22,8 @@ use tokio::{
 };
 
 use crate::{
-    chrome::{BODY, CAPTION, CONVERSATION_WIDTH, Chrome, LG, LINE, MD, XS},
+    chrome::{BODY, CAPTION, CONVERSATION_WIDTH, LG, LINE, MD, XS},
+    grid::GridAccess,
     text_field::{FieldKind, Submit, TextField},
 };
 use composer::ModelChip;
@@ -35,6 +36,7 @@ pub(super) struct ConversationPane {
     pub(super) launch: Option<u64>,
     client: DaemonClient,
     io: Handle,
+    access: GridAccess,
     editor: Entity<TextField>,
     pending: Pending,
     controls: Option<Arc<ConversationControls>>,
@@ -56,14 +58,13 @@ impl ConversationPane {
         launch: Option<u64>,
         client: DaemonClient,
         io: Handle,
+        access: GridAccess,
         cx: &mut Context<Self>,
     ) -> Self {
         let (publish, view) = watch::channel(ConversationView::Connecting);
         let watcher = client.clone();
         io.spawn(async move {
-            if let Err(error) = watcher.watch_conversation(session, pane, &publish).await {
-                publish.send_replace(ConversationView::Unavailable(format!("{error:#}")));
-            }
+            let _ = watcher.watch_conversation(session, pane, &publish).await;
         });
         let rendered = Arc::new(Notify::new());
         let painted = rendered.clone();
@@ -94,6 +95,7 @@ impl ConversationPane {
             launch,
             client,
             io,
+            access,
             editor,
             pending: Pending::default(),
             controls: None,
@@ -107,6 +109,11 @@ impl ConversationPane {
             rendered,
             _redraw: redraw,
         }
+    }
+
+    pub(super) fn read_only(&self) -> bool {
+        self.access.writable().is_none()
+            || matches!(*self.view.borrow(), ConversationView::Offline { .. })
     }
 
     pub(super) fn ended(&self) -> bool {
@@ -124,12 +131,32 @@ impl ConversationPane {
     fn sync(&mut self) -> Option<(&'static str, SharedString)> {
         let notice = {
             let view = self.view.borrow();
-            if !matches!(&*view, ConversationView::Ready(_)) {
+            let writable =
+                self.access.writable().is_some() && matches!(&*view, ConversationView::Ready(_));
+            if !writable {
                 self.controls = None;
                 self.model_chip = None;
-                self.scene.clear();
+                if let Some(cut) = view.snapshot() {
+                    // Even if the last Ready notification was coalesced, paint
+                    // the final complete transcript, but with no live requests.
+                    self.scene.sync(
+                        cut.generation,
+                        cut.revision,
+                        cut.items(),
+                        cut.last_changed_index(),
+                        Some(&[]),
+                    );
+                } else {
+                    self.scene.clear();
+                }
             }
             match &*view {
+                ConversationView::Offline { .. } => {
+                    Some(("Disconnected", view.offline_notice().unwrap().into()))
+                }
+                ConversationView::Ready(_) if !writable => {
+                    Some(("Read-only", "Session roster disconnected".into()))
+                }
                 ConversationView::Ready(cut) => {
                     self.scene.sync(
                         cut.generation,
@@ -175,7 +202,7 @@ impl ConversationPane {
 impl Render for ConversationPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.rendered.notify_one();
-        let c = Chrome::DARK;
+        let c = crate::chrome::TrustedChrome::current(cx);
         let notice = self.sync();
         let mut content = div()
             .w_full()
@@ -199,7 +226,8 @@ impl Render for ConversationPane {
                             .child(detail),
                     ),
             );
-        } else {
+        }
+        if !self.scene.rows.is_empty() {
             let pane = cx.weak_entity();
             content = content.child(
                 list(self.scene.list.clone(), move |i, _, cx| {
@@ -229,7 +257,9 @@ impl Render for ConversationPane {
             .text_color(rgb(c.ink))
             .line_height(LINE)
             .child(content)
-            .child(self.composer(show_editor, c, cx));
+            .when(!self.read_only(), |d| {
+                d.child(self.composer(show_editor, c, cx))
+            });
         if let Some(i) = self.scene.selected {
             root = root.child(self.permission_dialog(i, c, cx));
         } else if self.picker {

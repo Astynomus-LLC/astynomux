@@ -17,6 +17,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 tokio = { workspace = true, features = ["io-util", "process", "rt-multi-thread"] }
+ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 url = "2"
 wry = "0.58.2"
 
@@ -25,14 +26,17 @@ gpui = { version = "=0.2.2", features = ["test-support"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSScreen", "NSGraphics"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSEnumerator", "NSValue"] }
 objc2-web-kit = { version = "0.3", default-features = false, features = ["WKPreferences", "WKWebViewConfiguration", "WKWebsiteDataStore"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gdkx11 = "0.19"
 gtk = "0.19"
+rustix = { version = "1", features = ["event"] }
 webkit2gtk = { version = "3", features = ["v2_38"] }
-x11rb = "0.13"
+x11rb = { version = "0.13", features = ["randr"] }
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
-windows = { version = "0.62", features = ["Win32_Foundation"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Console", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }

@@ -1,16 +1,22 @@
 //! Only this desktop-owned UI may install packages and change grants. Rendering and
 //! input routing consult one immutable snapshot; neither path evaluates guest code.
 mod dock;
+mod gallery;
 #[cfg(test)]
 mod interaction;
 mod manager;
+mod palette;
+mod status;
 mod surface;
+#[cfg(test)]
+mod validation_interaction;
 
+pub(super) use status::StatusItems;
 pub(super) use surface::pane_card;
 
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 
-use astynomux_plugins::{Action, DesktopPlugins, PluginInfo, Snapshot};
+use astynomux_plugins::{Action, DesktopPlugins, Navigation, PluginInfo, Snapshot};
 use gpui::{Context, Entity, Focusable, KeyDownEvent, KeyUpEvent, Keystroke, Task, Window};
 use serde_json::Value;
 use tokio::runtime::Handle;
@@ -19,7 +25,7 @@ use crate::{SessionWindow, text_field::TextField};
 
 type ResolvedPane<'a> = (&'a str, u64, &'a astynomux_plugins::Surface);
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Target {
     plugin: String,
     generation: u64,
@@ -58,7 +64,9 @@ enum SpaceKind {
     Layout,
 }
 
+#[derive(Default)]
 enum MenuPage {
+    #[default]
     Closed,
     List,
     Commands(Target),
@@ -71,30 +79,38 @@ enum CloneSource {
 
 struct Manager {
     selected: Option<String>,
+    gallery: gallery::Gallery,
     path: Entity<TextField>,
     command: Option<(Target, Entity<TextField>)>,
+    shortcut: Option<Target>,
     clone_file: Option<(CloneSource, Entity<TextField>)>,
 }
 
+#[derive(Default)]
 pub(super) struct PluginUi {
-    pub(super) service: DesktopPlugins,
+    pub(super) service: Option<DesktopPlugins>,
     snapshot: Arc<Snapshot>,
+    pub(super) status: StatusItems,
     manager: Option<Manager>,
     space: Option<(Target, SpaceKind)>,
     menu: MenuPage,
+    palette: Option<palette::Palette>,
     diagnostic: Option<String>,
     captured: BTreeSet<String>,
-    _updates: Task<()>,
+    _updates: Option<Task<()>>,
 }
 
 impl PluginUi {
     pub(super) fn new(
-        config: &Path,
+        local: Option<(&Path, Arc<std::sync::Mutex<()>>)>,
         io: Handle,
         w: &mut Window,
         cx: &mut Context<SessionWindow>,
     ) -> Self {
-        let (service, mut updates) = DesktopPlugins::start(config.to_owned(), io);
+        let Some((config, turn)) = local else {
+            return Self::default();
+        };
+        let (service, mut updates) = DesktopPlugins::start_scoped(config.to_owned(), io, turn);
         let snapshot = Arc::clone(&updates.borrow_and_update());
         let task = cx.spawn_in(w, async move |this, cx| {
             while updates.changed().await.is_ok() {
@@ -113,14 +129,16 @@ impl PluginUi {
             });
         });
         Self {
-            service,
+            service: Some(service),
+            status: StatusItems::from_cut(&snapshot),
             snapshot,
             manager: None,
             space: None,
             menu: MenuPage::Closed,
+            palette: None,
             diagnostic: None,
             captured: BTreeSet::new(),
-            _updates: task,
+            _updates: Some(task),
         }
     }
 
@@ -164,6 +182,10 @@ impl PluginUi {
         self.space = None;
     }
 
+    pub(super) fn palette_open(&self) -> bool {
+        self.palette.is_some()
+    }
+
     pub(super) fn snapshot(&self) -> &Snapshot {
         &self.snapshot
     }
@@ -193,11 +215,24 @@ impl SessionWindow {
         {
             self.focus_settings(w);
         }
+        if StatusItems::changed(&self.plugins.snapshot, &next) {
+            self.plugins.status = StatusItems::from_cut(&next);
+            for tab in self.tabs.sessions() {
+                tab.view.grid.update(cx, |grid, cx| {
+                    grid.set_plugin_status(self.plugins.status.clone(), w, cx);
+                });
+            }
+        }
+        if let Some(p) = &mut self.plugins.palette {
+            p.refresh(&self.plugins.snapshot, &next);
+        }
         self.plugins.snapshot = next;
         if occupied != self.plugins.occupies_workspace() {
             // Updating the backing grid may focus it. Preserve a dialog editor's
             // caret while still reactivating the terminal after a pane unload.
-            let prior = self.settings_dialog.as_ref().and_then(|_| w.focused(cx));
+            let prior = (self.settings_dialog.is_some() || self.plugins.palette_open())
+                .then(|| w.focused(cx))
+                .flatten();
             self.plugin_workspace_changed(w, cx);
             if let Some(prior) = prior {
                 prior.focus(w);
@@ -206,11 +241,58 @@ impl SessionWindow {
         } else {
             cx.notify();
         }
+        while let Some(request) = self
+            .plugins
+            .service
+            .as_mut()
+            .and_then(DesktopPlugins::next_navigation)
+        {
+            self.plugin_navigation(request, w, cx);
+        }
+    }
+
+    fn plugin_navigation(&mut self, request: Navigation, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(owner) = self.plugins.snapshot.plugins.get(&request.id) else {
+            return;
+        };
+        if !owner.loaded || owner.generation != request.generation {
+            return;
+        }
+        let crate::SessionView::Ready(cut) = &self.view else {
+            return;
+        };
+        let Some(session) = cut.sessions.iter().find(|s| s.id == request.session) else {
+            return;
+        };
+        let prior = (self.settings_dialog.is_some() || self.plugins.palette_open())
+            .then(|| w.focused(cx))
+            .flatten();
+        if let Some(pane) = request.pane {
+            let key = (session.id, pane);
+            if session.pane != pane
+                && !cut.agents.contains_key(&key)
+                && !cut.pane_launches.contains_key(&key)
+                && !self
+                    .tabs
+                    .tab(session.id)
+                    .is_some_and(|tab| tab.view.grid.read(cx).has_pane(pane))
+            {
+                return;
+            }
+            self.task_open = false;
+            self.open_session_pane(request.session, pane, w, cx);
+        } else {
+            self.open_session(request.session, w, cx);
+        }
+        if let Some(prior) = prior {
+            prior.focus(w);
+        }
     }
 
     pub(super) fn plugin_workspace_changed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(w);
         if self.plugins.occupies_workspace() || !matches!(self.view, crate::SessionView::Ready(_)) {
+            self.sync_plugin_selection(cx);
             self.hide_active(w, cx);
             self.sync_browser(cx);
             cx.notify();
@@ -228,7 +310,9 @@ impl SessionWindow {
         self.plugins.diagnostic = self
             .plugins
             .service
-            .send(action)
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Desktop plugins are local-only"))
+            .and_then(|worker| worker.send(action))
             .err()
             .map(|e| format!("Could not send plugin action: {e:#}"));
         cx.notify();
@@ -251,7 +335,7 @@ impl SessionWindow {
         let Some(action) = binding(
             &self.plugins.snapshot,
             &e.keystroke,
-            self.settings_dialog.is_some(),
+            self.settings_dialog.is_some() || self.plugins.palette_open(),
         ) else {
             return;
         };
@@ -331,6 +415,7 @@ mod tests {
                 grants: Default::default(),
                 generation: 5,
                 ui: Arc::new(ui),
+                blocked_shortcuts: Default::default(),
                 error: None,
             },
         );

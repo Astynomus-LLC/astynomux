@@ -1,4 +1,8 @@
-use std::{collections::BTreeSet, ffi::OsStr, path::Path};
+use std::{
+    collections::BTreeSet,
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, ensure};
 use cap_std::fs::Dir;
@@ -17,6 +21,7 @@ pub(crate) struct Package {
     pub id: String,
     pub name: String,
     pub source: String,
+    pub relative_path: PathBuf,
     pub fingerprint: String,
     pub permissions: BTreeSet<Permission>,
 }
@@ -35,6 +40,7 @@ struct Manifest {
 
 pub(super) struct Input {
     dir: Dir,
+    relative_path: PathBuf,
     manifest: Manifest,
     raw: Option<String>,
 }
@@ -72,6 +78,7 @@ impl Input {
             );
             Ok(Some(Self {
                 dir,
+                relative_path: Path::new(name).join(&manifest.entry),
                 raw: Some(raw),
                 manifest,
             }))
@@ -92,6 +99,7 @@ impl Input {
                 .context("invalid standalone script id")?;
             Ok(Some(Self {
                 dir: parent.try_clone()?,
+                relative_path: PathBuf::from(name),
                 raw: None,
                 manifest: Manifest {
                     api_version: API_VERSION,
@@ -137,6 +145,7 @@ impl Input {
                 id,
                 name,
                 source,
+                relative_path: self.relative_path,
                 fingerprint: format!("{:x}", hash.finalize()),
                 permissions,
             },

@@ -41,7 +41,8 @@ impl PreviewDock {
 
 impl SessionWindow {
     pub(super) fn toggle_browser(&mut self, cx: &mut Context<Self>) {
-        if self.plugins.occupies_workspace()
+        if self.scope.host.is_some()
+            || self.plugins.occupies_workspace()
             || !matches!(self.view, SessionView::Ready(_))
             || self.tabs.active().is_none()
         {
@@ -54,12 +55,13 @@ impl SessionWindow {
 
     pub(super) fn sync_browser(&mut self, cx: &mut Context<Self>) {
         let selected = self.tabs.active().filter(|_| {
-            !self.plugins.occupies_workspace()
+            self.scope.host.is_none()
+                && !self.plugins.occupies_workspace()
                 && self.preview.open
                 && matches!(self.view, SessionView::Ready(_))
         });
         let device = self.settings.preview_device();
-        let covered = self.settings_dialog.is_some();
+        let covered = self.settings_dialog.is_some() || self.plugins.palette_open();
         if self.preview.mounted.as_ref().map(|m| m.session) == selected.map(|t| t.session) {
             if let Some(mount) = &self.preview.mounted {
                 mount

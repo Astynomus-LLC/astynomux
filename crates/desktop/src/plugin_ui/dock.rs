@@ -1,5 +1,7 @@
+use std::collections::BTreeSet;
+
 use astynomux_plugins::{PluginInfo, Snapshot, Surface, window_config::Side};
-use gpui::{Context, Div, Stateful, div, prelude::*, rgb};
+use gpui::{Context, Div, SharedString, Stateful, div, prelude::*, rgb};
 use serde_json::Value;
 
 use super::{MenuPage, PluginUi, Target, manager::control, surface::panel_card};
@@ -48,18 +50,48 @@ impl PluginUi {
             .is_some()
     }
 
-    pub(crate) fn issue(&self) -> Option<(&str, &str)> {
+    // The host also exposes these errors in the legacy discovery/package
+    // channels. Prefer the detailed notice with its recovery action, but do
+    // not hide a different problem from this or another provider.
+    fn has_notice(&self, owner: Option<&str>, message: &str) -> bool {
+        let slug = owner.and_then(|s| s.strip_prefix("mod:"));
+        self.snapshot.validation.iter().any(|notice| {
+            (owner.is_none() && notice.message == message)
+                || slug.is_some_and(|slug| {
+                    notice.path.extension().is_some_and(|ext| ext == "js")
+                        && notice.path.file_stem().is_some_and(|name| name == slug)
+                        && notice.message.contains(message)
+                })
+        })
+    }
+
+    pub(super) fn configuration_issues(&self) -> impl Iterator<Item = &str> {
         self.snapshot
             .problems
-            .first()
-            .map(|s| ("Configuration", s.as_str()))
-            .or_else(|| self.diagnostic.as_deref().map(|s| ("Plugins", s)))
-            .or_else(|| {
-                self.snapshot
-                    .plugins
-                    .iter()
-                    .find_map(|(owner, p)| Some((owner.as_str(), p.error.as_deref()?)))
+            .iter()
+            .map(String::as_str)
+            .filter(|issue| {
+                let (owner, message) = issue
+                    .split_once(": ")
+                    .filter(|(owner, _)| owner.starts_with("mod:"))
+                    .map_or((None, *issue), |(owner, message)| (Some(owner), message));
+                !self.has_notice(owner, message)
             })
+    }
+
+    pub(super) fn package_issues(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.snapshot.plugins.iter().filter_map(|(id, p)| {
+            let error = p.error.as_deref()?;
+            (!self.has_notice(Some(id), error)).then_some((id.as_str(), error))
+        })
+    }
+
+    pub(crate) fn issue(&self) -> Option<(&str, &str)> {
+        self.configuration_issues()
+            .next()
+            .map(|s| ("Configuration", s))
+            .or_else(|| self.diagnostic.as_deref().map(|s| ("Plugins", s)))
+            .or_else(|| self.package_issues().next())
             .or_else(|| {
                 self.snapshot
                     .feedback
@@ -73,7 +105,7 @@ impl PluginUi {
         self.snapshot
             .plugins
             .values()
-            .any(|p| p.loaded && (!p.ui.menus.is_empty() || !p.ui.panes.is_empty()))
+            .any(|p| p.loaded && (!p.ui.commands.is_empty() || !p.ui.panes.is_empty()))
     }
 }
 
@@ -155,21 +187,15 @@ impl SessionWindow {
                     .text_color(rgb(c.muted))
                     .child(menu.title.clone()),
             );
-            for (i, command) in menu.commands.iter().enumerate() {
-                let target = Target::new(&t.plugin, t.generation, command);
-                list = list.child(
-                    control(
-                        ("menu-command", i),
-                        p.ui.commands[command].clone(),
-                        c,
-                        cx,
-                        move |this, _, cx| {
-                            this.plugins.menu = MenuPage::Closed;
-                            this.submit_plugin(target.invoke(Value::Null), cx);
-                        },
-                    )
-                    .flex_none(),
-                );
+            for command in &menu.commands {
+                list = list.child(menu_command(
+                    &t.plugin,
+                    t.generation,
+                    command,
+                    p.ui.commands[command].clone(),
+                    c,
+                    cx,
+                ));
             }
         } else {
             let mut index = 0;
@@ -205,9 +231,29 @@ impl SessionWindow {
                                 cx.notify();
                             },
                         )
+                        .debug_selector(|| format!("command-menu:{owner}.{local}"))
                         .flex_none(),
                     );
                     index += 1usize;
+                }
+                // Explicit groups keep their order. Every other registered
+                // command is directly available without a second registration.
+                let grouped: BTreeSet<_> =
+                    p.ui.menus
+                        .values()
+                        .flat_map(|menu| &menu.commands)
+                        .collect();
+                for (local, title) in &p.ui.commands {
+                    if !grouped.contains(local) {
+                        list = list.child(menu_command(
+                            owner,
+                            p.generation,
+                            local,
+                            format!("{owner} · {title}"),
+                            c,
+                            cx,
+                        ));
+                    }
                 }
             }
         }
@@ -222,6 +268,29 @@ impl SessionWindow {
             ),
         )
     }
+}
+
+fn menu_command(
+    owner: &str,
+    generation: u64,
+    local: &str,
+    label: String,
+    c: Chrome,
+    cx: &mut Context<SessionWindow>,
+) -> Stateful<Div> {
+    let target = Target::new(owner, generation, local);
+    control(
+        SharedString::from(format!("command:{owner}.{local}:{generation}")),
+        label,
+        c,
+        cx,
+        move |this, _, cx| {
+            this.plugins.menu = MenuPage::Closed;
+            this.submit_plugin(target.invoke(Value::Null), cx);
+        },
+    )
+    .debug_selector(|| format!("menu-command:{owner}.{local}"))
+    .flex_none()
 }
 
 #[cfg(test)]
@@ -249,6 +318,7 @@ mod tests {
                 loaded,
                 generation: 1,
                 ui: Arc::new(ui),
+                blocked_shortcuts: Default::default(),
                 permissions: Default::default(),
                 grants: Default::default(),
                 error: None,

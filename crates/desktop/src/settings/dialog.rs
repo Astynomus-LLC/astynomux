@@ -8,8 +8,8 @@ use gpui::{
 use crate::{
     SessionWindow,
     chrome::{
-        BODY, CAPTION, Chrome, LG, LINE, MD, MODAL_SCRIM_OPACITY, PANE_RADIUS, SM,
-        TASK_STACK_WIDTH, action,
+        BODY, CAPTION, Chrome, LG, LINE, MD, MODAL_SCRIM_OPACITY, SM, TASK_STACK_WIDTH, action,
+        glass, hairline,
     },
     text_field::{FieldKind, TextField},
 };
@@ -22,6 +22,7 @@ const MAX_DAYS: u32 = 3650;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
     General,
+    Hosts,
     Appearance,
     Plugins,
     Settling,
@@ -31,6 +32,7 @@ pub(crate) struct SettingsDialog {
     pub(super) focus: FocusHandle,
     section: Section,
     pub(super) appearance: AppearanceEditor,
+    pub(super) host_editor: Option<super::hosts::HostEditor>,
     close: FocusHandle,
     previous_focus: Option<FocusHandle>,
     _contain_focus: gpui::Subscription,
@@ -126,11 +128,14 @@ impl SessionWindow {
             }
         });
         focus.focus(window);
-        self.start_plugin_settings(cx);
+        if self.plugins.service.is_some() {
+            self.start_plugin_settings(cx);
+        }
         self.settings_dialog = Some(SettingsDialog {
             focus,
             section: Section::General,
             appearance: AppearanceEditor::new(&self.settings, cx),
+            host_editor: None,
             close: cx.focus_handle().tab_index(1).tab_stop(true),
             previous_focus,
             _contain_focus: contain_focus,
@@ -141,6 +146,11 @@ impl SessionWindow {
         });
         self.sync_browser(cx);
         cx.notify();
+    }
+
+    pub(crate) fn show_hosts(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.show_settings(w, cx);
+        self.select_section(Section::Hosts, w, cx);
     }
 
     pub(crate) fn focus_settings(&self, window: &mut Window) {
@@ -159,6 +169,9 @@ impl SessionWindow {
     }
 
     pub(crate) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirm_discard_exported_key(true, window, cx) {
+            return;
+        }
         let Some(dialog) = self.settings_dialog.take_if(|dialog| !dialog.saving) else {
             return;
         };
@@ -177,9 +190,13 @@ impl SessionWindow {
         let Some(dialog) = self.settings_dialog.as_mut() else {
             return;
         };
-        let Some(client) = self.client.clone() else {
+        let Some(client) = self
+            .client
+            .clone()
+            .filter(|_| !matches!(self.view, SessionView::Offline { .. }))
+        else {
             dialog.settling =
-                SettlingEditor::Unavailable("The local daemon is not connected yet.".into());
+                SettlingEditor::Unavailable(format!("{} is not connected.", self.scope.label()));
             cx.notify();
             return;
         };
@@ -215,7 +232,10 @@ impl SessionWindow {
         let preview_changed = settings.preview_device() != self.settings.preview_device();
         let art_changed = settings.prefs.background_image != self.settings.prefs.background_image;
         self.settings = settings;
-        if native_changed && self.policy.send(self.settings.native_ui()).is_ok() {
+        if native_changed
+            && self.policy.send(self.settings.native_ui()).is_ok()
+            && !matches!(self.view, SessionView::Offline { .. })
+        {
             self.set_view(SessionView::Connecting, window, cx);
         } else if art_changed {
             let appearance = self.settings.appearance(self.shell_tsp);
@@ -238,6 +258,9 @@ impl SessionWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if device.is_none() && matches!(self.view, SessionView::Offline { .. }) {
+            return;
+        }
         let Some(dialog) = self.settings_dialog.as_mut().filter(|d| !d.saving) else {
             return;
         };
@@ -302,10 +325,15 @@ impl SessionWindow {
                 return;
             }
         };
-        let client = self
+        let Some(client) = self
             .client
             .clone()
-            .expect("settling rules loaded from the daemon");
+            .filter(|_| !matches!(self.view, SessionView::Offline { .. }))
+        else {
+            dialog.feedback = Some(Err(format!("{} is not connected.", self.scope.label())));
+            cx.notify();
+            return;
+        };
         dialog.saving = true;
         dialog.feedback = None;
         dialog.focus.focus(window);
@@ -374,12 +402,16 @@ impl SessionWindow {
             return;
         };
         if dialog.section != section {
+            let leaving_plugins = dialog.section == Section::Plugins;
             dialog.section = section;
             dialog.feedback = None;
             dialog.focus.focus(w);
             if section == Section::Settling && matches!(dialog.settling, SettlingEditor::NotLoaded)
             {
                 self.load_settling_rules(w, cx);
+            }
+            if leaving_plugins {
+                self.close_gallery();
             }
             cx.notify();
         }
@@ -391,12 +423,17 @@ impl SessionWindow {
         let mut navigation = div().flex_none().flex().flex_wrap().gap(SM);
         for (section, label) in [
             (Section::General, "General"),
+            (Section::Hosts, "Hosts"),
             (Section::Appearance, "Appearance"),
             (Section::Plugins, "Plugins"),
             (Section::Settling, "Settling"),
         ] {
+            if section == Section::Plugins && self.plugins.service.is_none() {
+                continue;
+            }
             navigation = navigation.child(
                 setting_button(label, label, enabled, c)
+                    .debug_selector(move || format!("settings-section:{label}"))
                     .when(section == dialog.section, |d| {
                         d.bg(rgb(c.selected)).text_color(rgb(c.ink))
                     })
@@ -423,12 +460,14 @@ impl SessionWindow {
                             }),
                     );
                 }
+                let native_enabled = enabled && !matches!(self.view, SessionView::Offline { .. });
                 div().flex().flex_col().gap(MD)
                     .child(settings_row("Native agent UI", "Use native conversations and supported terminal surfaces. Turn off for plain terminal launches.",
-                        setting_button("native-ui", on_off(self.settings.native_ui()), enabled, c)
-                            .when(enabled, |d| d.on_click(cx.listener(|this, _, w, cx| this.save_general(None, w, cx)))), c))
+                        setting_button("native-ui", on_off(self.settings.native_ui()), native_enabled, c)
+                            .when(native_enabled, |d| d.on_click(cx.listener(|this, _, w, cx| this.save_general(None, w, cx)))), c))
                     .child(settings_row("Browser preview size", "Layout width for browser previews.", devices, c))
             }
+            Section::Hosts => self.host_page(dialog, c, cx),
             Section::Appearance => self.render_appearance(c, cx),
             Section::Plugins => self.plugin_page(cx),
             Section::Settling => div()
@@ -445,16 +484,13 @@ impl SessionWindow {
             .when(enabled, |d| {
                 d.on_click(cx.listener(|this, _, w, cx| this.close_settings(w, cx)))
             });
-        let card = div()
+        let card = glass(c)
             .id("settings-card")
             .w_full()
             .max_w(TASK_STACK_WIDTH)
             .h(px(490.))
             .max_h(relative(1.))
             .overflow_hidden()
-            .rounded(PANE_RADIUS)
-            .border_1()
-            .border_color(rgb(c.edge))
             .bg(rgb(c.surface))
             .p(LG)
             .flex()
@@ -477,11 +513,11 @@ impl SessionWindow {
                     .min_h_0()
                     .overflow_y_scroll()
                     .border_t_1()
-                    .border_color(rgb(c.edge))
+                    .border_color(hairline(c))
                     .pt(MD)
                     .child(body),
             )
-            .when(dialog.saving, |d| d.child(settings_hint("Saving…", c)))
+            .when(dialog.saving, |d| d.child(settings_hint("Working…", c)))
             .when_some(dialog.feedback.as_ref(), |d, status| {
                 d.child(
                     div()
@@ -523,7 +559,7 @@ impl SessionWindow {
         c: Chrome,
         cx: &mut Context<Self>,
     ) -> Div {
-        let enabled = !dialog.saving;
+        let enabled = !dialog.saving && !matches!(self.view, SessionView::Offline { .. });
         let draft = match &dialog.settling {
             SettlingEditor::NotLoaded | SettlingEditor::Loading => {
                 return settings_hint("Loading settling rules…", c);

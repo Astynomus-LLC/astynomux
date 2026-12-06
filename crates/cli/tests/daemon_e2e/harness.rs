@@ -19,13 +19,13 @@ const CLI: &str = env!("CARGO_BIN_EXE_astynomux-cli");
 pub const DEADLINE: Duration = Duration::from_secs(10);
 
 // Cargo only provides CARGO_BIN_EXE_* for binaries in the package under test.
-// Ask it for the current core artifact rather than guessing a sibling path.
-fn build_daemon() -> Result<PathBuf> {
+// Ask it for the selected core artifact rather than guessing a sibling path.
+pub(super) fn build_core_target(kind: &str, target: &str) -> Result<PathBuf> {
     let profile_dir = Path::new(CLI).parent().context("CLI profile directory")?;
     let profile = profile_dir.file_name().context("CLI profile name")?;
     let output = std::process::Command::new(env!("CARGO"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args(["build", "-p", "astynomux-core", "--bin", "astynomux-core"])
+        .args(["build", "-p", "astynomux-core", kind, target])
         .arg("--target-dir")
         .arg(profile_dir.parent().context("CLI target directory")?)
         .arg("--profile")
@@ -36,10 +36,10 @@ fn build_daemon() -> Result<PathBuf> {
         })
         .arg("--message-format=json-render-diagnostics")
         .output()
-        .context("running cargo build for the daemon")?;
+        .with_context(|| format!("running cargo build for {target}"))?;
     ensure!(
         output.status.success(),
-        "building astynomux-core ({}): {}",
+        "building {target} ({}): {}",
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
@@ -47,17 +47,18 @@ fn build_daemon() -> Result<PathBuf> {
     for message in messages.into_iter::<serde_json::Value>() {
         let message = message?;
         if message["reason"] == "compiler-artifact"
-            && message["target"]["name"] == "astynomux-core"
+            && message["target"]["name"] == target
             && let Some(exe) = message["executable"].as_str()
         {
             return Ok(PathBuf::from(exe));
         }
     }
-    bail!("Cargo did not report the astynomux-core executable")
+    bail!("Cargo did not report the {target} executable")
 }
 
-static DAEMON: LazyLock<PathBuf> =
-    LazyLock::new(|| build_daemon().expect("building the daemon integration fixture"));
+static DAEMON: LazyLock<PathBuf> = LazyLock::new(|| {
+    build_core_target("--bin", "astynomux-core").expect("building the daemon integration fixture")
+});
 
 pub struct Sandbox {
     dir: TempDir,

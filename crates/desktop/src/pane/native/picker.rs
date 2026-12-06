@@ -13,13 +13,13 @@ use crate::{
 };
 
 const ENTRY_HEIGHT: Pixels = px(32.);
-const C: Chrome = Chrome::DARK;
 
 #[derive(Clone)]
 struct Target {
     tree: u64,
     node: u64,
     pane: WeakEntity<TerminalPane>,
+    palette: Chrome,
 }
 
 impl Target {
@@ -36,10 +36,11 @@ impl Target {
         button: Stateful<Div>,
         input: impl Fn(usize) -> Option<TreeInput> + 'static,
     ) -> Stateful<Div> {
+        let palette = self.palette;
         let target = self.clone();
         button
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(C.selected)).text_color(rgb(C.ink)))
+            .hover(move |s| s.bg(rgb(palette.selected)).text_color(rgb(palette.ink)))
             .on_click(move |click, window, cx| {
                 if matches!(click, ClickEvent::Mouse(_)) && click.standard_click() {
                     cx.stop_propagation();
@@ -62,12 +63,12 @@ fn caption(text: impl Into<SharedString>, color: u32) -> Div {
         .child(text.into())
 }
 
-fn key_hint(keys: &[String]) -> Div {
-    caption(keys.join("+"), C.muted)
+fn key_hint(palette: Chrome, keys: &[String]) -> Div {
+    caption(keys.join("+"), palette.muted)
         .flex_none()
         .px(XS)
         .rounded(XS)
-        .bg(rgb(C.canvas))
+        .bg(rgb(palette.canvas))
         .text_size(MICRO)
 }
 
@@ -84,7 +85,7 @@ fn cursor_byte(text: &str, cursor: usize) -> usize {
     text.len()
 }
 
-fn search(chrome: &PickerChrome, focused: bool, enabled: bool) -> Div {
+fn search(palette: Chrome, chrome: &PickerChrome, focused: bool, enabled: bool) -> Div {
     let query = chrome.query.as_deref().unwrap_or_default();
     let mut field = div()
         .w_full()
@@ -97,14 +98,18 @@ fn search(chrome: &PickerChrome, focused: bool, enabled: bool) -> Div {
         .overflow_hidden()
         .whitespace_nowrap()
         .border_b_1()
-        .border_color(rgb(if focused && enabled { C.focus } else { C.edge }))
-        .child(div().pr(SM).child(icon(Icon::Search, C.faint)));
+        .border_color(rgb(if focused && enabled {
+            palette.focus
+        } else {
+            palette.edge
+        }))
+        .child(div().pr(SM).child(icon(Icon::Search, palette.faint)));
     if let Some(cursor) = chrome.cursor.filter(|_| enabled) {
         let (before, after) = query.split_at(cursor_byte(query, cursor));
         if !before.is_empty() {
             field = field.child(div().min_w_0().truncate().child(before.to_owned()));
         }
-        field = field.child(div().w(HAIR).h(LINE).flex_none().bg(rgb(C.focus)));
+        field = field.child(div().w(HAIR).h(LINE).flex_none().bg(rgb(palette.focus)));
         if !after.is_empty() {
             field = field.child(div().min_w_0().truncate().child(after.to_owned()));
         }
@@ -114,7 +119,7 @@ fn search(chrome: &PickerChrome, focused: bool, enabled: bool) -> Div {
     if query.is_empty()
         && let Some(placeholder) = &chrome.placeholder
     {
-        field = field.child(caption(placeholder.clone(), C.faint));
+        field = field.child(caption(placeholder.clone(), palette.faint));
     }
     if let Some(total) = chrome.total {
         field = field.child(div().flex_1()).child(
@@ -123,7 +128,7 @@ fn search(chrome: &PickerChrome, focused: bool, enabled: bool) -> Div {
                     Some(noun) => format!("{total} {noun}"),
                     None => total.to_string(),
                 },
-                C.faint,
+                palette.faint,
             )
             .pl(XS)
             .flex_none()
@@ -134,7 +139,7 @@ fn search(chrome: &PickerChrome, focused: bool, enabled: bool) -> Div {
 }
 
 // A local, inert provider monogram. The descriptor is never interpreted as an asset URL.
-fn provider_mark(choice: &Choice) -> Option<Div> {
+fn provider_mark(palette: Chrome, choice: &Choice) -> Option<Div> {
     let provider = choice.info.icon.as_deref()?.strip_prefix("provider:")?;
     let mut letters = provider.chars();
     let mut text = letters.next()?.to_uppercase().to_string();
@@ -146,10 +151,10 @@ fn provider_mark(choice: &Choice) -> Option<Div> {
             .text_center()
             .whitespace_nowrap()
             .text_size(MICRO)
-            .text_color(rgb(C.ink))
+            .text_color(rgb(palette.teal))
             .child(text)
             .rounded(XS)
-            .bg(rgb(C.teal)),
+            .bg(rgb(palette.selected)),
     )
 }
 
@@ -162,6 +167,7 @@ fn control(
     enabled: bool,
     rail: bool,
 ) -> Stateful<Div> {
+    let palette = target.palette;
     let enabled = enabled && choice.info.disabled != Some(true);
     let id = SharedString::from(choice.id.clone());
     let button = div()
@@ -174,15 +180,15 @@ fn control(
         .items_center()
         .rounded(RADIUS)
         .border_1()
-        .border_color(rgb(if active { C.focus } else { C.edge }))
-        .when(active, |d| d.bg(rgb(C.selected)))
+        .border_color(rgb(if active { palette.focus } else { palette.edge }))
+        .when(active, |d| d.bg(rgb(palette.selected)))
         .text_size(CAPTION)
         .text_color(rgb(if !enabled {
-            C.faint
+            palette.faint
         } else if active {
-            C.ink
+            palette.ink
         } else {
-            C.muted
+            palette.muted
         }))
         .when(rail, |d| {
             d.w_full()
@@ -192,11 +198,11 @@ fn control(
                 .justify_center()
         })
         .child(if rail {
-            provider_mark(choice).unwrap_or_else(|| {
+            provider_mark(palette, choice).unwrap_or_else(|| {
                 if choice.info.icon.as_deref() == Some("users") {
-                    div().child(icon(Icon::Users, C.muted))
+                    div().child(icon(Icon::Users, palette.muted))
                 } else {
-                    caption(choice.label.clone(), C.muted)
+                    caption(choice.label.clone(), palette.muted)
                         .w_full()
                         .text_center()
                 }
@@ -205,10 +211,10 @@ fn control(
             div().min_w_0().truncate().child(choice.label.clone())
         })
         .when_some(choice.info.count.filter(|_| !rail), |d, n| {
-            d.child(caption(n.to_string(), C.faint))
+            d.child(caption(n.to_string(), palette.faint))
         })
         .when_some(choice.info.keys.as_deref().filter(|_| !rail), |d, keys| {
-            d.child(key_hint(keys))
+            d.child(key_hint(palette, keys))
         })
         .when(rail || choice.info.reason.is_some(), |d| {
             let mut text = choice.label.clone();
@@ -249,6 +255,7 @@ fn control_strip(
     enabled: bool,
     rail: bool,
 ) -> Stateful<Div> {
+    let palette = target.palette;
     div()
         .id(category.unwrap_or("actions"))
         .w_full()
@@ -260,7 +267,7 @@ fn control_strip(
         .gap(XS)
         .when(rail, |d| d.flex_col())
         .when_some(heading, |d, title| {
-            d.child(caption(title.to_owned(), C.muted).pr(XS))
+            d.child(caption(title.to_owned(), palette.muted).pr(XS))
         })
         .children(choices.iter().map(|choice| {
             let active = if category.is_some() {
@@ -308,6 +315,7 @@ fn row(
     current: bool,
     enabled: bool,
 ) -> Stateful<Div> {
+    let palette = target.palette;
     let enabled = enabled && choice.info.disabled != Some(true);
     let detail = choice.info.reason.as_ref().or(choice.info.detail.as_ref());
     let badges = choice.info.badges.as_deref().unwrap_or_default();
@@ -320,7 +328,7 @@ fn row(
         .flex_col()
         .child(div().min_w_0().truncate().child(choice.label.clone()))
         .when_some(detail, |d, detail| {
-            d.child(caption(detail.clone(), C.muted).text_size(MICRO))
+            d.child(caption(detail.clone(), palette.muted).text_size(MICRO))
         });
     let button = div()
         // An order may repeat the same opaque choice in different groups. Include its
@@ -334,11 +342,15 @@ fn row(
         .gap(SM)
         .px(SM)
         .border_l_2()
-        .border_color(rgb(if selected { C.focus } else { C.surface }))
+        .border_color(rgb(if selected {
+            palette.focus
+        } else {
+            palette.surface
+        }))
         .rounded(RADIUS)
-        .when(selected, |d| d.bg(rgb(C.selected)))
-        .text_color(rgb(if enabled { C.ink } else { C.faint }))
-        .children(provider_mark(choice))
+        .when(selected, |d| d.bg(rgb(palette.selected)))
+        .text_color(rgb(if enabled { palette.ink } else { palette.faint }))
+        .children(provider_mark(palette, choice))
         .child(name)
         .when(!badges.is_empty(), |d| {
             d.child(
@@ -350,23 +362,25 @@ fn row(
                     .gap(XS)
                     .overflow_hidden()
                     .children(badges.iter().take(4).map(|badge| {
-                        caption(badge.clone(), C.muted)
+                        caption(badge.clone(), palette.muted)
                             .flex_none()
                             .text_size(MICRO)
                             .px(XS)
                             .rounded(RADIUS)
                             .border_1()
-                            .border_color(rgb(C.edge))
+                            .border_color(rgb(palette.edge))
                     }))
                     .when(badges.len() > 4, |d| {
-                        d.child(caption(format!("+{}", badges.len() - 4), C.faint))
+                        d.child(caption(format!("+{}", badges.len() - 4), palette.faint))
                     }),
             )
         })
         .when_some(choice.info.keys.as_deref(), |d, keys| {
-            d.child(key_hint(keys))
+            d.child(key_hint(palette, keys))
         })
-        .when(current, |d| d.child(caption("Current", C.teal).flex_none()))
+        .when(current, |d| {
+            d.child(caption("Current", palette.teal).flex_none())
+        })
         .when(selected && enabled, |d| {
             let choice = choice.clone();
             d.child(
@@ -377,8 +391,8 @@ fn row(
                         .rounded(RADIUS)
                         .px(XS)
                         .border_1()
-                        .border_color(rgb(C.focus))
-                        .child(caption("Choose", C.focus)),
+                        .border_color(rgb(palette.focus))
+                        .child(caption("Choose", palette.focus)),
                     move || TreeInput::Activate {
                         item: choice.id.clone(),
                     },
@@ -472,6 +486,7 @@ impl RenderOnce for Rows {
 }
 
 fn rows(target: Target, picker: &PickerState, enabled: bool) -> Rows {
+    let palette = target.palette;
     let order = picker.order.clone();
     let items = picker.items.clone();
     let selected = picker
@@ -493,8 +508,10 @@ fn rows(target: Target, picker: &PickerState, enabled: bool) -> Rows {
                     .gap(SM)
                     .flex()
                     .items_center()
-                    .child(caption(label.clone(), C.muted).font_weight(FontWeight::SEMIBOLD))
-                    .when_some(*count, |d, n| d.child(caption(n.to_string(), C.faint)))
+                    .child(caption(label.clone(), palette.muted).font_weight(FontWeight::SEMIBOLD))
+                    .when_some(*count, |d, n| {
+                        d.child(caption(n.to_string(), palette.faint))
+                    })
                     .into_any_element(),
                 PickerEntry::Item(id) => row(
                     &target,
@@ -530,7 +547,9 @@ pub(super) fn render(
     };
     let chrome = &picker.chrome;
     let enabled = enabled && node.content.disabled != Some(true);
+    let palette = crate::chrome::TrustedChrome::current(cx);
     let target = Target {
+        palette,
         tree: tree_id,
         node: node.id,
         pane: cx.weak_entity(),
@@ -547,12 +566,12 @@ pub(super) fn render(
         .gap(XS)
         .px(SM)
         .py(XS)
-        .text_color(rgb(C.ink))
+        .text_color(rgb(palette.ink))
         .rounded(crate::chrome::PANE_RADIUS)
         .border_1()
-        .border_color(rgb(C.edge))
+        .border_color(rgb(palette.edge))
         .text_size(BODY)
-        .bg(rgb(C.surface));
+        .bg(rgb(palette.surface));
     if let Some(title) = node.content.title.as_ref().or(node.content.label.as_ref()) {
         panel = panel.child(
             div()
@@ -563,7 +582,7 @@ pub(super) fn render(
         );
     }
     if let Some(subtitle) = &chrome.subtitle {
-        panel = panel.child(caption(subtitle.clone(), C.muted));
+        panel = panel.child(caption(subtitle.clone(), palette.muted));
     }
     if let Some(tabs) = chrome.tabs.as_deref().filter(|c| !c.is_empty()) {
         panel = panel.child(control_strip(
@@ -590,7 +609,7 @@ pub(super) fn render(
     if chrome.search.as_deref() != Some("none")
         && (chrome.search.is_some() || chrome.query.is_some() || chrome.placeholder.is_some())
     {
-        body = body.child(search(chrome, focused, enabled));
+        body = body.child(search(palette, chrome, focused, enabled));
     }
     if !rail && !scopes.is_empty() {
         body = body.child(control_strip(
@@ -612,10 +631,10 @@ pub(super) fn render(
         .any(|e| matches!(e, PickerEntry::Item(_)))
     {
         let empty = chrome.empty.as_deref().unwrap_or("No choices");
-        body = body.child(caption(empty.to_owned(), C.muted).px(SM).py(SM));
+        body = body.child(caption(empty.to_owned(), palette.muted).px(SM).py(SM));
     }
     if let Some(message) = &chrome.message {
-        body = body.child(caption(message.clone(), C.muted));
+        body = body.child(caption(message.clone(), palette.muted));
     }
     if rail {
         let side = div()
@@ -625,7 +644,7 @@ pub(super) fn render(
             .flex_col()
             .gap(XS)
             .border_r_1()
-            .border_color(rgb(C.edge))
+            .border_color(rgb(palette.edge))
             .pr(XS)
             .when(!actions.is_empty(), |d| {
                 d.child(control_strip(
@@ -668,14 +687,14 @@ pub(super) fn render(
             )
             .pt(XS)
             .border_t_1()
-            .border_color(rgb(C.edge)),
+            .border_color(rgb(palette.edge)),
         );
         if let Some(detail) = &level.detail {
             panel = panel.child(
                 div()
                     .w_full()
                     .px(XS)
-                    .text_color(rgb(C.muted))
+                    .text_color(rgb(palette.muted))
                     .text_size(MICRO)
                     .child(detail.clone()),
             );
@@ -687,7 +706,7 @@ pub(super) fn render(
         ));
     }
     if let Some(keys) = node.content.keys.as_deref().filter(|k| !k.is_empty()) {
-        panel = panel.child(key_hint(keys));
+        panel = panel.child(key_hint(palette, keys));
     }
     panel.into_any_element()
 }

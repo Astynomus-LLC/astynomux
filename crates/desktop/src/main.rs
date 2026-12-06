@@ -3,8 +3,11 @@
 mod browser;
 mod chrome;
 mod conversation;
+mod daemon_notice;
+mod frame;
 mod geometry;
 mod grid;
+mod hosts;
 mod layout;
 mod pane;
 mod plugin_ui;
@@ -18,6 +21,8 @@ mod task_surface;
 mod terminal_paint;
 mod text_field;
 mod workspace;
+#[cfg(target_os = "linux")]
+mod x11_window;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -25,9 +30,9 @@ use anyhow::{Context as _, Result, bail, ensure};
 use astynomux_client::{DaemonClient, SessionSnapshot, SessionView, ensure_daemon};
 use chrome::{BODY, CAPTION, Chrome, Icon, LG, LINE, MD, SM, XS, icon};
 use gpui::{
-    App, Application, Bounds, Context, Div, Entity, FocusHandle, FontWeight, KeyBinding, Menu,
-    MenuItem, MouseButton, ScrollHandle, Task, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, actions, div, point, prelude::*, px, rgb, size,
+    App, Application, Context, Div, Entity, FocusHandle, FontWeight, KeyBinding, Menu, MenuItem,
+    MouseButton, ScrollHandle, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, actions,
+    div, point, prelude::*, px, rgb, size,
 };
 use grid::SessionGrid;
 use sidebar::Sidebar;
@@ -38,7 +43,7 @@ use tokio::{
     sync::{oneshot, watch},
 };
 
-const USAGE: &str = "Usage: astynomux [--config PATH]";
+const USAGE: &str = "Usage: astynomux [--config PATH] [check FILE]";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 actions!(
@@ -51,6 +56,7 @@ actions!(
         PreviousTab,
         OpenSession,
         OpenSettings,
+        OpenCommandPalette,
         ToggleTask,
         ToggleBrowser,
         SplitRight,
@@ -61,11 +67,14 @@ actions!(
 
 struct SessionViews {
     grid: Entity<SessionGrid>,
-    task: Entity<TaskSurface>,
+    task: Option<Entity<TaskSurface>>,
 }
 
 struct SessionWindow {
+    scope: hosts::HostScope,
+    trust: Option<hosts::TrustRequest>,
     view: SessionView,
+    dismissed_daemon: Option<astynomux_client::Version>,
     sidebar: Sidebar,
     client: Option<DaemonClient>,
     io: runtime::Handle,
@@ -83,11 +92,12 @@ struct SessionWindow {
     settings_dialog: Option<settings::SettingsDialog>,
     plugins: plugin_ui::PluginUi,
     error: Option<String>,
-    _updates: Task<()>,
+    _updates: Option<Task<()>>,
 }
 
 impl SessionWindow {
     fn new(
+        scope: hosts::HostScope,
         mut rx: watch::Receiver<SessionView>,
         available: oneshot::Receiver<DaemonClient>,
         io: runtime::Handle,
@@ -100,13 +110,21 @@ impl SessionWindow {
         focus.focus(window);
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
-        let plugins = plugin_ui::PluginUi::new(settings.config_dir(), io.clone(), window, cx);
+        let plugins = plugin_ui::PluginUi::new(
+            scope
+                .host
+                .is_none()
+                .then(|| (settings.config_dir(), scope.plugin_turn.clone())),
+            io.clone(),
+            window,
+            cx,
+        );
         let updates = cx.spawn_in(window, async move |this, cx| {
             let client = available.await.ok();
             if this
                 .update(cx, |this, _| {
-                    if let Some(client) = &client {
-                        this.plugins.service.connect(client.clone());
+                    if let (Some(client), Some(plugins)) = (&client, &this.plugins.service) {
+                        plugins.connect(client.clone());
                     }
                     this.client = client;
                 })
@@ -130,7 +148,10 @@ impl SessionWindow {
             }
         });
         Self {
+            scope,
+            trust: None,
             view: SessionView::Connecting,
+            dismissed_daemon: None,
             sidebar: Sidebar::new(cx.focus_handle()),
             client: None,
             io,
@@ -148,7 +169,7 @@ impl SessionWindow {
             settings_dialog: None,
             plugins,
             error: None,
-            _updates: updates,
+            _updates: Some(updates),
         }
     }
 
@@ -161,8 +182,12 @@ impl SessionWindow {
                 // A ready cut already in flight can predate the user's save.
                 return;
             };
-            if !matches!(&self.view, SessionView::Ready(old) if old.desktop_policy == Some(policy))
-            {
+            if self.dismissed_daemon != Some(new.daemon_version) {
+                self.dismissed_daemon = None;
+            }
+            let peer_changed = matches!(&self.view, SessionView::Ready(old)
+                if old.daemon_version != new.daemon_version);
+            if self.view.snapshot().and_then(|s| s.desktop_policy) != Some(policy) {
                 self.shell_tsp = policy.shell_tsp;
                 let appearance = self.settings.appearance(policy.shell_tsp);
                 for tab in self.tabs.sessions() {
@@ -178,11 +203,41 @@ impl SessionWindow {
             {
                 self.sidebar.project(new);
             }
+            if peer_changed || !matches!(self.view, SessionView::Ready(_)) {
+                for tab in self.tabs.sessions() {
+                    tab.view.grid.update(cx, |g, cx| {
+                        if peer_changed {
+                            // Even if GPUI skipped Offline, a pending confirmation
+                            // cannot authorize a close against the replacement peer.
+                            g.set_read_only(true, cx);
+                        }
+                        g.set_read_only(false, cx);
+                    });
+                }
+            }
             self.reconcile(new, window, cx);
+        } else if let SessionView::Offline { last, .. } = &view {
+            // A GPUI paint can skip Ready entirely. Project the exact retained
+            // snapshot, but don't reconcile selection or remount subscriptions.
+            if let Some(last) = last
+                && !self.view.snapshot().is_some_and(|s| Arc::ptr_eq(s, last))
+            {
+                self.sidebar.project(last);
+            }
+            for tab in self.tabs.sessions() {
+                tab.view.grid.update(cx, |g, cx| g.set_read_only(true, cx));
+            }
         } else if matches!(self.view, SessionView::Ready(_)) {
             self.hide_active(window, cx);
         }
+        if self.scope.host.is_some() && matches!(view, SessionView::Unavailable(_)) {
+            self.tabs = Tabs::default();
+            self.sidebar = Sidebar::new(cx.focus_handle());
+            self.client = None;
+            self.task_open = false;
+        }
         self.view = view;
+        self.sync_plugin_selection(cx);
         self.sync_browser(cx);
         self.keep_settings_focus(window, cx);
         cx.notify();
@@ -191,6 +246,10 @@ impl SessionWindow {
 
 impl Render for SessionWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let trusted = self.trusted_chrome(window);
+        if cx.try_global::<chrome::TrustedChrome>().map(|base| base.0) != Some(trusted) {
+            cx.set_global(chrome::TrustedChrome(trusted));
+        }
         let c = self.frame_chrome(window);
         if cx.try_global::<Chrome>() != Some(&c) {
             cx.set_global(c);
@@ -203,7 +262,7 @@ impl Render for SessionWindow {
             .on_action(cx.listener(|this, _: &CloseTab, w, cx| {
                 if this.plugins.occupies_workspace() {
                     this.back_to_workspace(w, cx);
-                } else if let Some(id) = this.tabs.current().map(tabs::OpenTab::id) {
+                } else if let Some(id) = this.tabs.current().cloned() {
                     this.close_tab(&id, w, cx);
                 }
             }))
@@ -211,6 +270,9 @@ impl Render for SessionWindow {
             .on_action(cx.listener(|this, _: &PreviousTab, w, cx| this.cycle(true, w, cx)))
             .on_action(cx.listener(|this, _: &OpenSession, w, cx| this.focus_sidebar(w, cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, w, cx| this.show_settings(w, cx)))
+            .on_action(
+                cx.listener(|this, _: &OpenCommandPalette, w, cx| this.open_command_palette(w, cx)),
+            )
             .on_action(cx.listener(|this, _: &ToggleTask, w, cx| this.toggle_task(w, cx)))
             .on_action(cx.listener(|this, _: &ToggleBrowser, _, cx| this.toggle_browser(cx)))
             .on_mouse_down(
@@ -240,52 +302,63 @@ impl Render for SessionWindow {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(c.canvas))
+            .bg(chrome::backplate(c))
             .text_color(rgb(c.ink))
             .text_size(BODY)
-            .line_height(LINE);
-        let page = self.arrange_window(page, c, window, cx);
+            .line_height(LINE)
+            .child(chrome::reflected_light(c));
+        let page = self
+            .arrange_window(page, c, window, cx)
+            .children(self.daemon_notice(trusted, window, cx));
         // Keep the workspace in the same element tree when the dialog opens.
         // Pane and sidebar menus are deferred; the modal must occlude them too.
-        div().relative().size_full().child(page).children(
-            self.render_settings(c, cx)
-                .map(|dialog| gpui::deferred(dialog).with_priority(1)),
-        )
-    }
-}
-
-async fn observe(
-    config: Option<PathBuf>,
-    updates: watch::Sender<SessionView>,
-    available: oneshot::Sender<DaemonClient>,
-    native_ui: watch::Receiver<bool>,
-) {
-    let result = async {
-        let client = ensure_daemon(config.as_deref(), STARTUP_TIMEOUT).await?;
-        if available.send(client.clone()).is_err() {
-            return Ok(());
-        }
-        client.watch_desktop(&updates, native_ui).await
-    }
-    .await;
-    if let Err(error) = result {
-        let _ = updates.send(SessionView::Unavailable(format!("{error:#}")));
+        div()
+            .relative()
+            .size_full()
+            .child(page)
+            .children(
+                self.render_palette(c, cx)
+                    .map(|palette| gpui::deferred(palette).with_priority(1)),
+            )
+            .children(
+                self.render_settings(c, cx)
+                    .map(|dialog| gpui::deferred(dialog).with_priority(1)),
+            )
     }
 }
 
 fn main() -> Result<()> {
-    let mut args = std::env::args_os().skip(1);
-    let config = match args.next().as_deref() {
-        None => None,
-        Some(flag) if flag == "--config" => Some(PathBuf::from(args.next().context(USAGE)?)),
+    let mut args = std::env::args_os().skip(1).peekable();
+    let config = if args.next_if(|arg| arg == "--config").is_some() {
+        Some(PathBuf::from(args.next().context(USAGE)?))
+    } else {
+        None
+    };
+    // Keep Explorer launches console-free, but let the GUI-subsystem binary
+    // report check results to its invoking console (or inherited pipes).
+    #[cfg(windows)]
+    if args.peek().is_some() {
+        use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    }
+    match args.next().as_deref() {
+        None => (),
+        Some(cmd) if cmd == "check" => {
+            let path = PathBuf::from(args.next().context(USAGE)?);
+            ensure!(args.next().is_none(), USAGE);
+            let file = settings::Settings::config_file(config.as_deref())?;
+            astynomux_plugins::check_file(file.parent().context(USAGE)?, &path)?;
+            println!("{}: OK", path.display());
+            return Ok(());
+        }
         Some(flag) if flag == "--help" || flag == "-h" => {
             println!("{USAGE}");
             return Ok(());
         }
         _ => bail!(USAGE),
-    };
-    ensure!(args.next().is_none(), USAGE);
+    }
     let settings = settings::Settings::load(config.as_deref())?;
+    let frame = frame::Store::new(settings::Settings::config_file(config.as_deref())?);
     let runtime = runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -302,7 +375,7 @@ fn main() -> Result<()> {
                 }
             })
             .detach();
-            let bounds = Bounds::centered(None, size(px(980.), px(620.)), cx);
+            let placement = frame.placement(cx);
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some("Astynomux".into()),
@@ -312,15 +385,25 @@ fn main() -> Result<()> {
                     traffic_light_position: cfg!(target_os = "macos")
                         .then_some(point(chrome::MD, (chrome::TABS - chrome::ICON) / 2.)),
                 }),
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                display_id: placement.display_id,
+                window_bounds: Some(WindowBounds::Windowed(placement.bounds)),
+                show: !cfg!(any(target_os = "macos", windows)),
                 ..Default::default()
             };
             if let Err(error) = cx.open_window(options, move |window, cx| {
-                let (tx, rx) = watch::channel(SessionView::Connecting);
-                let (available, client) = oneshot::channel();
-                let (policy, native_ui) = watch::channel(settings.native_ui());
-                io.spawn(observe(config, tx, available, native_ui));
-                cx.new(|cx| SessionWindow::new(rx, client, io, settings, policy, window, cx))
+                frame.attach(placement, window, cx);
+                cx.new(|cx| {
+                    SessionWindow::connect_host(
+                        hosts::HostScope {
+                            config,
+                            ..Default::default()
+                        },
+                        io,
+                        settings,
+                        window,
+                        cx,
+                    )
+                })
             }) {
                 eprintln!("Cannot open the Astynomux window: {error:#}");
                 std::process::exit(1);

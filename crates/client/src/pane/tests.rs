@@ -20,6 +20,116 @@ fn watching(client: DaemonClient) -> (watch::Receiver<PaneView>, JoinHandle<Resu
     )
 }
 
+#[tokio::test(start_paused = true)]
+async fn resumable_flapping_peer_exhausts_with_the_last_full_scrollback() {
+    use crate::RecoveryStatus;
+    let (client, mut peer) = crate::test_socket::resumable();
+    let (mut rx, worker) = watching(client);
+    for generation in 1..=5u64 {
+        let (request, mut channel) = peer.next().await;
+        assert!(matches!(
+            request,
+            Request::Attach {
+                session: SESSION,
+                pane: Some(PANE),
+                graphics: true
+            }
+        ));
+        let marker = format!("cut-{generation}");
+        // Each new cut rewinds the history range. Never append old history.
+        write_reply(
+            &mut channel,
+            &Reply::Frame {
+                frame: frame(generation, 10, 10, &[&marker]),
+            },
+        )
+        .await
+        .unwrap();
+        at(&mut rx, generation).await;
+        assert_history(&rx, generation, 10, &[&marker]);
+        channel.write_all(b"{\"version\":").await.unwrap();
+        drop(channel);
+        let lost = rx
+            .wait_for(|v| matches!(v, PaneView::Offline { .. }))
+            .await
+            .unwrap();
+        let PaneView::Offline {
+            last: Some(grid),
+            status,
+            ..
+        } = &*lost
+        else {
+            panic!("lost scrollback after drop: {:?}", &*lost);
+        };
+        assert_eq!(grid.screen[0].chars, format!("screen-{generation}"));
+        assert_eq!(grid.history[0].chars, marker);
+        if generation < 5 {
+            assert_eq!(*status, RecoveryStatus::Reconnecting(generation as u8));
+        } else {
+            assert_eq!(*status, RecoveryStatus::Exhausted);
+        }
+    }
+    worker.await.unwrap().unwrap_err();
+}
+
+#[tokio::test(start_paused = true)]
+async fn stable_attachment_renews_budget_and_failed_opens_keep_its_history() {
+    use crate::RecoveryStatus;
+    let (client, mut peer) = crate::test_socket::resumable();
+    let (mut rx, worker) = watching(client);
+    for revision in 1..=2 {
+        let (_, mut channel) = peer.next().await;
+        write_reply(
+            &mut channel,
+            &Reply::Frame {
+                frame: frame(revision, 0, 0, &["saved"]),
+            },
+        )
+        .await
+        .unwrap();
+        at(&mut rx, revision).await;
+        if revision == 2 {
+            time::advance(std::time::Duration::from_secs(30)).await;
+        }
+        drop(channel);
+        let lost = rx
+            .wait_for(|v| matches!(v, PaneView::Offline { .. }))
+            .await
+            .unwrap();
+        assert!(matches!(
+            &*lost,
+            PaneView::Offline {
+                status: RecoveryStatus::Reconnecting(1),
+                ..
+            }
+        ));
+    }
+    for _ in 0..4 {
+        let (request, channel) = peer.next().await;
+        assert!(matches!(
+            request,
+            Request::Attach {
+                session: SESSION,
+                pane: Some(PANE),
+                ..
+            }
+        ));
+        drop(channel); // No snapshot from any attempted attachment.
+    }
+    worker.await.unwrap().unwrap_err();
+    let view = rx.borrow();
+    assert!(matches!(
+        &*view,
+        PaneView::Offline {
+            status: RecoveryStatus::Exhausted,
+            ..
+        }
+    ));
+    let grid = view.snapshot().unwrap();
+    assert_eq!((grid.generation, grid.revision), (2, 2));
+    assert_eq!(grid.history[0].chars, "saved");
+}
+
 async fn attachment(listener: &Listener) -> Stream {
     let (request, stream) = accept(listener).await;
     assert!(matches!(
@@ -187,7 +297,7 @@ async fn even_a_valid_first_frame_cannot_mask_a_permanently_malformed_stream() {
     bounded(async {
         let (_dir, listener, client) = endpoint();
         let (mut rx, worker) = watching(client);
-        for attempt in 1..=MAX_INVALID_STREAMS {
+        for attempt in 1..=crate::connection::MAX_INVALID_STREAMS {
             let mut peer = attachment(&listener).await;
             send(&mut peer, frame(1, 0, 0, &[])).await;
             at(&mut rx, 1).await;

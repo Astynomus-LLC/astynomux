@@ -157,6 +157,11 @@ async fn saved_layout_and_mod_follow_the_daemon_across_rejected_and_corrected_ed
         s.window.names.iter().any(|n| n == "desk")
     })
     .await?;
+    plugins.send(Action::Enable("mod:monitor".into()))?;
+    until(&mut updates, "initial daemon cut", |s| {
+        panel_text(s) == Some("cut:")
+    })
+    .await?;
     let desk = root.join("layouts/desk.json");
     let mut layout: serde_json::Value = serde_json::from_slice(&fs::read(&desk)?)?;
     layout["sidebar"] = "right".into();
@@ -168,11 +173,6 @@ async fn saved_layout_and_mod_follow_the_daemon_across_rejected_and_corrected_ed
     })
     .await?;
 
-    plugins.send(Action::Enable("mod:monitor".into()))?;
-    until(&mut updates, "initial daemon cut", |s| {
-        panel_text(s) == Some("cut:")
-    })
-    .await?;
     let generation = updates.borrow().plugins["mod:monitor"].generation;
     let id = success(case.cli().args([
         "create",
@@ -357,6 +357,12 @@ async fn shipped_renderer_follows_live_agent_and_recovers_in_place_after_bad_sav
             && matches!(board(s), Some(View::RenderError {message}) if message.contains("board demonstration"))
     }).await?;
     editor_rename(&installed, &fs::read(source)?)?;
+    plugins.send(Action::Check(installed.clone()))?;
+    until(&mut updates, "checked corrected renderer", |s| {
+        s.feedback.as_deref().is_some_and(|m| m.ends_with(": OK"))
+    })
+    .await?;
+    plugins.send(Action::Reload("agent-status".into()))?;
     until(
         &mut updates,
         "repaired board seeded from current daemon cut",
@@ -366,5 +372,132 @@ async fn shipped_renderer_follows_live_agent_and_recovers_in_place_after_bad_sav
     success(case.cli().args(["kill", id])).await?;
     until(&mut updates, "cleared board", empty).await?;
     daemon.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_pulse_counts_sessions_but_jumps_between_waiting_panes() -> Result<()> {
+    const OWNER: &str = "session-pulse";
+    const CLI: &str = env!("CARGO_BIN_EXE_astynomux-cli");
+    const ASK: &str = "{\"type\":\"tool_execution_start\",\"toolName\":\"ask\"}\r";
+    let case = Sandbox::new()?;
+    fs::write(
+        case.config(),
+        "data_dir = 'data'\nsocket_path = 'private/sock'\n",
+    )?;
+    let mut daemon = case.start(Some(&case.config())).await?;
+    let root = case.path("desktop");
+    let (mut plugins, mut rx) =
+        DesktopPlugins::start(root.clone(), tokio::runtime::Handle::current());
+    plugins.connect(ensure_daemon(Some(&case.config()), DEADLINE).await?);
+    let source = root.join("examples/session-pulse.js");
+    until(&mut rx, "sample available for installation", |_| {
+        source.is_file()
+    })
+    .await?;
+    plugins.send(Action::Install(source.clone()))?;
+    until(&mut rx, "permissionless disabled installation", |s| {
+        s.plugins
+            .get(OWNER)
+            .is_some_and(|p| !p.enabled && !p.loaded && p.permissions.is_empty())
+    })
+    .await?;
+    plugins.send(Action::Enable(OWNER.into()))?;
+    let count = |s: &Snapshot, expected: &str| {
+        s.plugins
+            .get(OWNER)
+            .and_then(|p| p.ui.status.get("waiting"))
+            .is_some_and(|status| status.text == expected)
+    };
+    until(&mut rx, "subscribed with no waiting agents", |s| {
+        count(s, "0")
+    })
+    .await?;
+    let generation = rx.borrow().plugins[OWNER].generation;
+    let id = success(
+        case.cli()
+            .args(["create", "pulse", "--adapter", "pi", "--", CLI, "ingest"]),
+    )
+    .await?;
+    let id = id.trim();
+    let session = id.parse()?;
+    let details: serde_json::Value =
+        serde_json::from_str(&success(case.cli().args(["inspect", id])).await?)?;
+    let first = details["pane"].as_u64().context("initial pane")?;
+    plugins.select(Some((session, Some(first))));
+    let shows = |s: &Snapshot, pane: u64, state| {
+        matches!(&s.plugins[OWNER].ui.panels["activity"].view, View::Column {children}
+            if children.iter().any(|e| matches!(e, View::Text {text} if *text == format!("Session {id} · Pane {pane}")))
+            && children.iter().any(|e| matches!(e, View::StatusChip {state: actual} if *actual == state))
+            && children.iter().any(|e| matches!(e, View::Text {text} if text.starts_with("Last activity · ") && text.ends_with(" UTC"))))
+    };
+    use astynomux_client::AgentState::{WaitingForInput, Working};
+    success(case.cli().args(["send", id, ASK])).await?;
+    until(&mut rx, "live first pane and count", |s| {
+        count(s, "1") && shows(s, first, WaitingForInput)
+    })
+    .await?;
+    let second: u64 = success(case.cli().args([
+        "split",
+        id,
+        "horizontal",
+        "--adapter",
+        "pi",
+        "--",
+        CLI,
+        "ingest",
+    ]))
+    .await?
+    .trim()
+    .parse()?;
+    success(case.cli().args(["send", id, ASK])).await?;
+    until(&mut rx, "two waiting panes counted once", |s| {
+        count(s, "1") && shows(s, second, WaitingForInput)
+    })
+    .await?;
+
+    let mut revised = fs::read(source)?;
+    revised.extend_from_slice(b"\n// Saved installed copy.\n");
+    editor_rename(&root.join("plugins/session-pulse.js"), &revised)?;
+    until(
+        &mut rx,
+        "new generation seeded with selection and daemon cut",
+        |s| {
+            count(s, "1")
+                && s.plugins[OWNER].generation != generation
+                && shows(s, second, WaitingForInput)
+        },
+    )
+    .await?;
+    let generation = rx.borrow().plugins[OWNER].generation;
+    plugins.send(Action::Invoke {
+        id: OWNER.into(),
+        generation,
+        command: "next-waiting".into(),
+        args: serde_json::Value::Null,
+    })?;
+    until(&mut rx, "jump completed", |s| {
+        s.feedback
+            .as_deref()
+            .is_some_and(|f| f.starts_with("session-pulse.next-waiting:"))
+    })
+    .await?;
+    let focus = plugins.next_navigation().context("command navigation")?;
+    assert_eq!((focus.session, focus.pane), (session, Some(second)));
+    success(
+        case.cli()
+            .args(["send", id, "{\"type\":\"agent_start\"}\r"]),
+    )
+    .await?;
+    until(
+        &mut rx,
+        "latest activity changed; another pane still waits",
+        |s| count(s, "1") && shows(s, second, Working),
+    )
+    .await?;
+    success(case.cli().args(["close-pane", id, &first.to_string()])).await?;
+    until(&mut rx, "waiting pane cleared", |s| count(s, "0")).await?;
+    daemon.kill().await?;
+    until(&mut rx, "disconnected is not zero", |s| count(s, "—")).await?;
     Ok(())
 }

@@ -133,6 +133,15 @@ pub(super) fn lock(control: &Dir) -> Result<fs::File> {
     Ok(file)
 }
 
+pub(crate) fn host_active(control: &Dir) -> Result<bool> {
+    let lease = regular(control, "host.lock".as_ref(), false)?.into_std();
+    match lease.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(fs::TryLockError::WouldBlock) => Ok(true),
+        Err(fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
 pub(crate) fn write_new(dir: &Dir, name: &str, data: &[u8]) -> Result<()> {
     let mut file = dir.open_with(name, options().write(true).create_new(true))?;
     file.write_all(data)?;
@@ -156,7 +165,7 @@ pub(crate) fn sync_dir(dir: &Dir) -> io::Result<()> {
 
 // Never replace even an empty destination directory, dangling link, or file
 // created between the inventory check and publication. No cross-device copy.
-pub(super) fn publish(
+pub(crate) fn publish(
     stage: &Dir,
     packages: &Dir,
     stage_path: &Path,

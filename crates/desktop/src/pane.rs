@@ -19,6 +19,7 @@ use url::Url;
 use crate::{
     chrome::{ART_OPACITY, CAPTION, Chrome, RADIUS, SM, XXS},
     geometry::Tile,
+    grid::GridAccess,
     settings::Appearance,
     terminal_paint::{self, BACKGROUND},
 };
@@ -43,6 +44,11 @@ enum Display<'a> {
 
 fn display(native_ui: bool, view: Option<&TreeView>) -> Display<'_> {
     let notice = match view {
+        Some(TreeView::Offline {
+            last: Some(cut), ..
+        }) if native_ui && cut.tree.as_ref().is_some_and(|tree| !tree.suspended) => {
+            return Display::Native(cut);
+        }
         Some(TreeView::Ready(cut)) if cut.tree.as_ref().is_some_and(|tree| !tree.suspended) => {
             if native_ui {
                 return Display::Native(cut);
@@ -70,6 +76,31 @@ async fn next_cut<T>(stream: &mut Option<watch::Receiver<T>>) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WriteStamp {
+    roster: u64,
+    rows: u64,
+    tree: Option<u64>,
+}
+
+impl WriteStamp {
+    fn current(access: &GridAccess, rows: &PaneView, trees: Option<&TreeView>) -> Option<Self> {
+        let PaneView::Ready(grid) = rows else {
+            return None;
+        };
+        let tree = match trees {
+            Some(TreeView::Offline { .. }) => return None,
+            Some(TreeView::Ready(cut)) => Some(cut.generation),
+            _ => None,
+        };
+        Some(Self {
+            roster: access.writable()?,
+            rows: grid.generation,
+            tree,
+        })
+    }
+}
+
 pub(super) struct TerminalPane {
     pub(super) launch: Option<u64>,
     focus: FocusHandle,
@@ -77,7 +108,9 @@ pub(super) struct TerminalPane {
     trees: Option<watch::Receiver<TreeView>>,
     appearance: Appearance,
     scene: Option<NativeScene>,
-    keys: mpsc::Sender<Write>,
+    access: GridAccess,
+    painted: Option<WriteStamp>,
+    keys: mpsc::Sender<(WriteStamp, Write)>,
     write_error: watch::Receiver<Option<String>>,
     keyboard: Keyboard,
     keyboard_focus: Option<[Subscription; 2]>,
@@ -96,6 +129,7 @@ impl TerminalPane {
         tile: &Tile,
         client: DaemonClient,
         io: Handle,
+        access: GridAccess,
         appearance: Appearance,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -104,9 +138,7 @@ impl TerminalPane {
         let (publish, view) = watch::channel(PaneView::Connecting);
         let observer = client.clone();
         io.spawn(async move {
-            if let Err(e) = observer.watch_pane(session, pane, &publish).await {
-                publish.send_replace(PaneView::Unavailable(e.to_string()));
-            }
+            let _ = observer.watch_pane(session, pane, &publish).await;
         });
         // The launch flag offers negotiation; only the live cut selects the view.
         // Old daemons and ordinary CLI-created panes have no host to subscribe to.
@@ -122,11 +154,26 @@ impl TerminalPane {
 
         let (keys, mut pending) = mpsc::channel(256);
         let (failure, write_error) = watch::channel(None);
+        let write_access = access.clone();
+        let write_rows = view.clone();
+        let write_trees = trees.clone();
         io.spawn(async move {
             // Only one outstanding write for this explicit destination. Never retry
             // an ambiguous RPC, nor execute the tail of a potentially partial line.
             let mut paused = false;
-            while let Some(message) = pending.recv().await {
+            while let Some((stamp, message)) = tokio::select! {
+                biased;
+                _ = failure.closed() => None,
+                next = pending.recv() => next,
+            } {
+                let current = WriteStamp::current(
+                    &write_access,
+                    &write_rows.borrow(),
+                    write_trees.as_ref().map(watch::Receiver::borrow).as_deref(),
+                );
+                if current != Some(stamp) {
+                    continue;
+                }
                 let result = match message {
                     Write::Resume => {
                         paused = false;
@@ -183,6 +230,8 @@ impl TerminalPane {
             trees,
             appearance,
             scene: None,
+            access,
+            painted: None,
             keys,
             write_error,
             keyboard: Keyboard::default(),
@@ -244,6 +293,15 @@ impl TerminalPane {
         }
     }
 
+    pub(super) fn read_only(&self) -> bool {
+        self.access.writable().is_none()
+            || matches!(*self.view.borrow(), PaneView::Offline { .. })
+            || self
+                .trees
+                .as_ref()
+                .is_some_and(|t| matches!(*t.borrow(), TreeView::Offline { .. }))
+    }
+
     pub(super) fn ended(&self) -> bool {
         matches!(&*self.view.borrow(), PaneView::Ended)
     }
@@ -290,7 +348,7 @@ impl TerminalPane {
             return None;
         }
         let view = self.view.borrow();
-        let PaneView::Ready(grid) = &*view else {
+        let Some(grid) = view.snapshot() else {
             return None;
         };
         self.keyboard.mode(grid.generation, grid.keyboard_flags);
@@ -357,7 +415,7 @@ impl TerminalPane {
                 );
             }
             Gesture::Page(direction) => {
-                if let PaneView::Ready(grid) = &*self.view.borrow()
+                if let Some(grid) = self.view.borrow().snapshot()
                     && self
                         .viewport
                         .scroll(f32::from(direction) * f32::from(grid.rows), grid.into())
@@ -381,14 +439,22 @@ impl TerminalPane {
     }
 
     fn enqueue(&mut self, write: Write, resume: bool, window: &Window, cx: &mut Context<Self>) {
+        let stamp = WriteStamp::current(
+            &self.access,
+            &self.view.borrow(),
+            self.trees.as_ref().map(watch::Receiver::borrow).as_deref(),
+        );
+        let Some(stamp) = stamp.filter(|stamp| Some(*stamp) == self.painted) else {
+            return;
+        };
         let remote_fault = self.write_error.borrow().is_some();
         if self.local_error.is_some() || remote_fault {
             self.keyboard.focus(window.modifiers());
-            if resume && (!remote_fault || self.keys.try_send(Write::Resume).is_ok()) {
+            if resume && (!remote_fault || self.keys.try_send((stamp, Write::Resume)).is_ok()) {
                 self.local_error = None;
                 cx.notify();
             }
-        } else if let Err(error) = self.keys.try_send(write) {
+        } else if let Err(error) = self.keys.try_send((stamp, write)) {
             self.keyboard.focus(window.modifiers());
             self.local_error = Some(match error {
                 mpsc::error::TrySendError::Full(_) => "Input queue full; input interrupted",
@@ -400,7 +466,7 @@ impl TerminalPane {
 
     fn wheel(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
         let view = self.view.borrow();
-        let PaneView::Ready(grid) = &*view else {
+        let Some(grid) = view.snapshot() else {
             return;
         };
         let height = terminal_paint::cell_size(window).height;
@@ -442,14 +508,16 @@ impl Render for TerminalPane {
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(Self::key_up))
             .on_modifiers_changed(cx.listener(Self::modifiers_changed));
-        let c = Chrome::DARK;
+        let c = Chrome::current(cx);
+        let view = self.view.borrow();
         let tree = self.trees.as_ref().map(watch::Receiver::borrow);
         let source = display(self.appearance.native_ui, tree.as_deref());
-        let view = self.view.borrow();
+        self.painted = WriteStamp::current(&self.access, &view, tree.as_deref());
         match source {
             Display::Native(cut) => {
+                let content = crate::chrome::TrustedChrome::current(cx);
                 root = root
-                    .bg(rgb(c.canvas))
+                    .bg(rgb(content.canvas))
                     .when_some(self.appearance.background.as_ref(), |d, path| {
                         d.child(
                             img(path.clone())
@@ -460,20 +528,20 @@ impl Render for TerminalPane {
                                 .opacity(ART_OPACITY),
                         )
                     })
-                    .child(
-                        div().relative().size_full().child(
-                            self.scene
-                                .get_or_insert_with(NativeScene::default)
-                                .render(cut, cx),
+                    .child(div().relative().size_full().child(
+                        self.scene.get_or_insert_with(NativeScene::default).render(
+                            cut,
+                            self.painted.is_some(),
+                            cx,
                         ),
-                    );
+                    ));
             }
             Display::Rows(notice) => {
                 self.scene = None;
                 root = root
                     .bg(rgb(BACKGROUND))
                     .on_scroll_wheel(cx.listener(Self::wheel));
-                if let PaneView::Ready(grid) = &*view {
+                if let Some(grid) = view.snapshot() {
                     self.keyboard.mode(grid.generation, grid.keyboard_flags);
                     self.viewport.top(grid.into());
                     let mut viewport = self.viewport;
@@ -483,7 +551,7 @@ impl Render for TerminalPane {
                         canvas(
                             |_, _, _| (),
                             move |bounds, _, window, cx| {
-                                if let PaneView::Ready(grid) = &*current.borrow() {
+                                if let Some(grid) = current.borrow().snapshot() {
                                     terminal_paint::paint(
                                         grid,
                                         viewport.top(grid.into()),
@@ -516,6 +584,14 @@ impl Render for TerminalPane {
             }
         }
         let message = match &*view {
+            PaneView::Ready(_)
+                if tree
+                    .as_deref()
+                    .is_some_and(|t| matches!(t, TreeView::Offline { .. })) =>
+            {
+                tree.as_deref().and_then(TreeView::offline_notice)
+            }
+            PaneView::Offline { .. } => view.offline_notice(),
             PaneView::Ready(_) => self
                 .local_error
                 .map(str::to_owned)
@@ -535,9 +611,9 @@ impl Render for TerminalPane {
                     .px(SM)
                     .py(XXS)
                     .border_t_1()
-                    .border_color(rgb(Chrome::DARK.edge))
-                    .bg(rgb(Chrome::DARK.strip))
-                    .text_color(rgb(Chrome::DARK.ink))
+                    .border_color(rgb(c.edge))
+                    .bg(rgb(c.strip))
+                    .text_color(rgb(c.ink))
                     .text_size(CAPTION)
                     .child(message),
             );

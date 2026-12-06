@@ -185,6 +185,117 @@ async fn bootstrap(
     subscription.unwrap()
 }
 
+#[tokio::test(start_paused = true)]
+async fn resumable_roster_replaces_agents_without_replaying_launch_preferences() {
+    use crate::RecoveryStatus;
+    let (client, mut peer) = crate::test_socket::resumable();
+    let (tx, mut rx) = watch::channel(SessionView::Connecting);
+    let (_setting, preference) = watch::channel(true);
+    let worker = tokio::spawn(async move { client.watch_desktop(&tx, preference).await });
+    for (index, pane) in [12, 19].into_iter().enumerate() {
+        let e = event(7, pane, None, AgentState::Working);
+        let (request, mut subscription) = peer.next().await;
+        assert!(matches!(request, Request::Subscribe));
+        write_reply(
+            &mut subscription,
+            &Reply::Subscribed {
+                states: vec![e.clone()],
+            },
+        )
+        .await
+        .unwrap();
+        let (request, mut list) = peer.next().await;
+        assert!(matches!(request, Request::List));
+        write_reply(
+            &mut list,
+            &Reply::Sessions {
+                sessions: vec![session(7, pane, true)],
+            },
+        )
+        .await
+        .unwrap();
+        if index == 0 {
+            let (request, mut policy) = peer.next().await;
+            assert!(matches!(request, Request::SetNativeUi { enabled: true }));
+            write_reply(&mut policy, &Reply::Ok).await.unwrap();
+        }
+        let (request, mut inspect) = peer.next().await;
+        assert!(matches!(request, Request::Inspect { session: 7 }));
+        write_reply(
+            &mut inspect,
+            &Reply::Error {
+                code: "not_found".into(),
+                message: "gone".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let live = ready(&mut rx).await;
+        assert_eq!(live.sessions[0].pane, pane);
+        assert_eq!(*live.agents, BTreeMap::from([((7, pane), e)]));
+        if index == 0 {
+            drop(subscription);
+            let lost = rx
+                .wait_for(|v| {
+                    matches!(
+                        v,
+                        SessionView::Offline {
+                            status: RecoveryStatus::Reconnecting(1),
+                            ..
+                        }
+                    )
+                })
+                .await
+                .unwrap();
+            assert!(Arc::ptr_eq(lost.snapshot().unwrap(), &live));
+        } else {
+            write_reply(
+                &mut subscription,
+                &Reply::Error {
+                    code: "permission_denied".into(),
+                    message: "rejected".into(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+    }
+    worker.await.unwrap().unwrap_err();
+    assert!(matches!(
+        &*rx.borrow(),
+        SessionView::Offline {
+            status: RecoveryStatus::Stopped,
+            ..
+        }
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_preference_acknowledgement_stops_the_watch_without_resending() {
+    let (client, mut peer) = crate::test_socket::resumable();
+    let (tx, rx) = watch::channel(SessionView::Connecting);
+    let (_setting, preference) = watch::channel(true);
+    let worker = tokio::spawn(async move { client.watch_desktop(&tx, preference).await });
+    let (request, mut subscription) = peer.next().await;
+    assert!(matches!(request, Request::Subscribe));
+    write_reply(&mut subscription, &Reply::Subscribed { states: vec![] })
+        .await
+        .unwrap();
+    let (request, mut list) = peer.next().await;
+    assert!(matches!(request, Request::List));
+    write_reply(&mut list, &Reply::Sessions { sessions: vec![] })
+        .await
+        .unwrap();
+    let (request, unconfirmed) = peer.next().await;
+    assert!(matches!(request, Request::SetNativeUi { enabled: true }));
+    drop(unconfirmed);
+    worker.await.unwrap().unwrap_err();
+    assert!(
+        matches!(&*rx.borrow(), SessionView::Offline { status: crate::RecoveryStatus::Stopped, last: None, reason }
+        if reason.contains("desktop preference not confirmed"))
+    );
+}
+
 fn watching(
     client: DaemonClient,
 ) -> (
@@ -232,6 +343,28 @@ async fn list_preserves_v1_0_unknown_liveness_and_subscribe_accepts_the_v1_2_cut
             br#"{"version":{"major":1,"minor":2},"type":"subscribed","states":[]}"#));
         assert!(matches!(request, Request::Subscribe));
         assert!(result.unwrap().states.is_empty());
+    }).await;
+}
+
+#[tokio::test]
+async fn roster_version_follows_the_subscription_across_daemon_replacements() {
+    bounded(async {
+        let (_dir, listener, client) = endpoint();
+        let (mut rx, worker) = watching(client);
+        for minor in [10, crate::VERSION.minor, crate::VERSION.minor + 1] {
+            let (request, mut stream) = accept(&listener).await;
+            assert!(matches!(request, Request::Subscribe));
+            let record = format!("{{\"version\":{{\"major\":1,\"minor\":{minor}}},\"type\":\"subscribed\",\"states\":[]}}\n");
+            stream.write_all(record.as_bytes()).await.unwrap();
+            let (request, mut list) = accept(&listener).await;
+            assert!(matches!(request, Request::List));
+            list_reply(&mut list, vec![]).await;
+            assert_eq!(ready(&mut rx).await.daemon_version, Version { major: 1, minor });
+            drop(stream);
+            rx.wait_for(|v| matches!(v, SessionView::Unavailable(_))).await.unwrap();
+        }
+        drop(rx);
+        worker.await.unwrap().unwrap();
     }).await;
 }
 
@@ -300,6 +433,8 @@ async fn unsupported_major_and_rejected_subscribe_are_not_an_empty_success() {
         let diagnostic = format!("{:#}", result.err().expect("older peer rejected the subscription"));
         assert!(diagnostic.contains("invalid_message"));
         assert!(diagnostic.contains("unknown request type subscribe"));
+        assert!(diagnostic.contains("Daemon protocol 1.1"));
+        assert!(diagnostic.contains("update astynomux-core"));
     }).await;
 }
 
@@ -491,7 +626,8 @@ async fn first_classification_discovers_its_session_without_a_roster_tick() {
         let (_dir, listener, client) = endpoint();
         let (tx, mut rx) = watch::channel(SessionView::Connecting);
         // A periodic list cannot satisfy this test within the socket deadline.
-        let feed = client.follow_connection(&tx, Duration::from_secs(3600), None);
+        let mut retry = client.watch_retry();
+        let feed = client.follow_connection(&tx, Duration::from_secs(3600), None, &mut retry);
         let peer = async {
             let mut sub = bootstrap(&listener, vec![], vec![]).await;
             assert!(ready(&mut rx).await.sessions.is_empty());

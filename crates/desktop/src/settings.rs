@@ -14,6 +14,7 @@ use appearance::FrameTheme;
 
 mod appearance;
 mod dialog;
+mod hosts;
 pub(super) use dialog::SettingsDialog;
 
 #[derive(Clone)]
@@ -23,9 +24,11 @@ pub(super) struct Appearance {
     pub background: Option<Arc<Path>>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 struct Preferences {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    hosts: Vec<crate::hosts::Host>,
     native_ui: bool,
     preview_device: Device,
     #[serde(skip_serializing_if = "FrameTheme::is_default")]
@@ -37,6 +40,7 @@ struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            hosts: Vec::new(),
             native_ui: true,
             preview_device: Device::Desktop,
             theme: FrameTheme::default(),
@@ -45,20 +49,24 @@ impl Default for Preferences {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Settings {
     path: PathBuf,
     prefs: Preferences,
 }
 
 impl Settings {
-    pub(super) fn load(config: Option<&Path>) -> Result<Self> {
-        let file = match config {
+    pub(super) fn config_file(config: Option<&Path>) -> Result<PathBuf> {
+        Ok(match config {
             Some(path) => std::path::absolute(path)?,
             None => std::env::home_dir()
                 .context("cannot locate the user's home directory")?
                 .join(".config/astynomux/config.toml"),
-        };
-        let mut path = file.into_os_string();
+        })
+    }
+
+    pub(super) fn load(config: Option<&Path>) -> Result<Self> {
+        let mut path = Self::config_file(config)?.into_os_string();
         path.push(".desktop.json");
         Self::read(path.into())
     }
@@ -102,16 +110,22 @@ impl Settings {
     }
 
     pub(crate) fn save_preview_device(path: PathBuf, device: Device) -> Result<Self> {
-        Self::update(path, |prefs| prefs.preview_device = device)
+        Self::update(path, |prefs| {
+            prefs.preview_device = device;
+            Ok(())
+        })
     }
 
     fn save_native_ui(path: PathBuf, native_ui: bool) -> Result<Self> {
-        Self::update(path, |prefs| prefs.native_ui = native_ui)
+        Self::update(path, |prefs| {
+            prefs.native_ui = native_ui;
+            Ok(())
+        })
     }
 
-    fn update(path: PathBuf, apply: impl FnOnce(&mut Preferences)) -> Result<Self> {
+    fn update(path: PathBuf, apply: impl FnOnce(&mut Preferences) -> Result<()>) -> Result<Self> {
         let mut settings = Self::read(path)?;
-        apply(&mut settings.prefs);
+        apply(&mut settings.prefs)?;
         let dir = settings
             .path
             .parent()

@@ -23,6 +23,57 @@ fn watching(client: DaemonClient) -> (watch::Receiver<ConversationView>, JoinHan
     )
 }
 
+#[tokio::test(start_paused = true)]
+async fn resumable_conversation_replaces_even_same_revision_and_ends_without_rebind() {
+    use crate::RecoveryStatus;
+    let (client, mut peer) = crate::test_socket::resumable();
+    let (mut rx, worker) = watching(client);
+    for (index, text) in ["first attachment", "only this item survived"]
+        .into_iter()
+        .enumerate()
+    {
+        let (request, mut channel) = peer.next().await;
+        assert!(matches!(
+            request,
+            Request::SubscribeConversation {
+                session: SESSION,
+                pane: Some(PANE),
+                controls: true
+            }
+        ));
+        let generation = index as u64 + 1;
+        let item = message(generation, Role::Agent, text);
+        write_reply(&mut channel, &snapshot(17, vec![item.clone()]))
+            .await
+            .unwrap();
+        at(&mut rx, generation, 17).await;
+        assert_eq!(
+            rx.borrow().snapshot().unwrap().items(),
+            std::slice::from_ref(&item)
+        );
+        if index == 0 {
+            drop(channel);
+            let lost = rx
+                .wait_for(|v| {
+                    matches!(
+                        v,
+                        ConversationView::Offline {
+                            status: RecoveryStatus::Reconnecting(1),
+                            ..
+                        }
+                    )
+                })
+                .await
+                .unwrap();
+            assert_eq!(lost.snapshot().unwrap().items(), [item]);
+        } else {
+            write_reply(&mut channel, &Reply::Ended).await.unwrap();
+        }
+    }
+    worker.await.unwrap().unwrap();
+    assert!(matches!(*rx.borrow(), ConversationView::Ended));
+}
+
 async fn subscription(listener: &Listener) -> Stream {
     let (request, stream) = accept(listener).await;
     assert!(

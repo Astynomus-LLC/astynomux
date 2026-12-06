@@ -1,4 +1,6 @@
 //! Presentation only: row order and keyboard navigation over the window's current feed cut.
+mod board;
+mod overview;
 mod settlement;
 
 use std::{
@@ -20,8 +22,8 @@ use gpui::{
 use crate::{
     SessionWindow,
     chrome::{
-        CAPTION, Chrome, FAMILY, FOOTER, HEADER, Icon, LG, LINE, MD, MICRO, RADIUS, ROW, SM, XL,
-        XS, activity_dot, hint, icon,
+        CAPTION, Chrome, FAMILY, HEADER, Icon, LINE, MD, MICRO, RADIUS, ROW, SM, XL, XS,
+        activity_dot, hairline, hint, icon, tint,
     },
     geometry::sidebar_width,
 };
@@ -45,7 +47,10 @@ enum Group {
     Pinned,
     Reactivated,
     Waiting,
-    Reported,
+    Working,
+    Error,
+    Blocked,
+    Done,
     Unreported,
     Settled,
 }
@@ -62,7 +67,10 @@ impl Group {
             (_, true, ..) => Self::Pinned,
             (_, _, Some(_), _) => Self::Reactivated,
             (_, _, _, Some(AgentState::WaitingForInput)) => Self::Waiting,
-            (_, _, _, Some(_)) => Self::Reported,
+            (_, _, _, Some(AgentState::Working)) => Self::Working,
+            (_, _, _, Some(AgentState::Error)) => Self::Error,
+            (_, _, _, Some(AgentState::Blocked)) => Self::Blocked,
+            (_, _, _, Some(AgentState::Done)) => Self::Done,
             _ => Self::Unreported,
         }
     }
@@ -114,7 +122,7 @@ fn entries(snapshot: &SessionSnapshot) -> Vec<Entry> {
     rows
 }
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
 struct Groups([usize; Group::Settled as usize + 1]);
 
 impl Groups {
@@ -132,6 +140,26 @@ impl Groups {
 
     fn count(&self, group: Group) -> usize {
         self.0[group as usize]
+    }
+
+    fn heading(&self, group: Group, idle: usize) -> String {
+        let count = self.count(group);
+        let label = match group {
+            Group::Pinned => "Pinned",
+            Group::Reactivated => "Reactivated",
+            Group::Waiting => "Needs input",
+            Group::Working => "Working",
+            Group::Error => "Error",
+            Group::Blocked => "Blocked",
+            Group::Done => "Done",
+            Group::Unreported if idle == 0 => "Unclassified",
+            Group::Unreported if idle == count => "Idle",
+            Group::Unreported => {
+                return format!("Idle  {idle}   ·   Unclassified  {}", count - idle);
+            }
+            Group::Settled => "Settled",
+        };
+        format!("{label}  {count}")
     }
 }
 
@@ -308,6 +336,8 @@ impl Entry {
 
 pub(super) struct Sidebar {
     rows: Rc<Vec<Entry>>,
+    board_index: board::BoardIndex,
+    overview_counts: std::cell::OnceCell<overview::StatusCounts>,
     groups: Groups,
     counts: AgentCounts,
     spaces: Rc<Spaces>,
@@ -317,7 +347,7 @@ pub(super) struct Sidebar {
     list: ListState,
     settled_list: ListState,
     settlement: SettlementControls,
-    focus: FocusHandle,
+    pub(super) focus: FocusHandle,
     cursor: Option<u64>, // session identity survives promotion/demotion
 }
 
@@ -325,6 +355,8 @@ impl Sidebar {
     pub(super) fn new(focus: FocusHandle) -> Self {
         Self {
             rows: Rc::default(),
+            board_index: Default::default(),
+            overview_counts: Default::default(),
             groups: Groups::default(),
             counts: AgentCounts::default(),
             spaces: Rc::default(),
@@ -364,6 +396,7 @@ impl Sidebar {
         });
         self.cursor = cursor.map(|index| rows[index].session);
         self.rows = Rc::new(rows);
+        self.board_index = Default::default();
         self.groups = groups;
         // A highlighted row may move to the other list without changing its identity.
         if let Some(index) = cursor
@@ -386,6 +419,7 @@ impl Sidebar {
             self.settlement.project(&snapshot.sessions);
         }
         self.counts = agent_counts(snapshot);
+        self.overview_counts.take();
         // Agent promotions do not move spaces. Do not rebuild the directory
         // index on the hot event path when the roster and launch cache survived.
         if !same_roster.is_some_and(|s| Arc::ptr_eq(&s.pane_launches, &snapshot.pane_launches)) {
@@ -425,12 +459,7 @@ impl SessionWindow {
         if row.group != Group::Settled && row.state == Some(AgentState::WaitingForInput) {
             self.task_open = false;
         }
-        self.open_session(row.session, window, cx);
-        if let Some(tab) = self.tabs.tab(row.session) {
-            tab.view
-                .grid
-                .update(cx, |grid, cx| grid.focus_pane(row.pane, window, cx));
-        }
+        self.open_session_pane(row.session, row.pane, window, cx);
     }
 
     pub(super) fn focus_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -489,42 +518,18 @@ impl SessionWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let rail = div()
+        let panel = div()
             .id("session-sidebar")
+            .debug_selector(|| "session-sidebar".into())
             .track_focus(&self.sidebar.focus)
             .on_key_down(cx.listener(Self::sidebar_key))
             .w(sidebar_width(window.viewport_size().width))
             .flex_none()
             .flex()
             .flex_col()
-            .overflow_hidden()
-            .bg(rgb(c.strip))
-            .map(|r| {
-                if self.plugins.sidebar_right() {
-                    r.border_l_1()
-                } else {
-                    r.border_r_1()
-                }
-            })
-            .border_color(rgb(c.edge));
-        let new_enabled = !self.creating && self.client.is_some();
-        let new = div()
-            .id("sidebar-new-space")
-            .size(XL)
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(RADIUS)
-            .child(icon(
-                Icon::Plus,
-                if new_enabled { c.muted } else { c.faint },
-            ))
-            .when(new_enabled, |b| {
-                b.cursor_pointer()
-                    .hover(move |s| s.bg(rgb(c.selected)))
-                    .tooltip(move |_, cx| hint("New session", cx))
-                    .on_click(cx.listener(|this, _, w, cx| this.new_tab(w, cx)))
-            });
+            .py(XS)
+            .overflow_hidden();
+        let live = matches!(self.view, super::SessionView::Ready(_));
         let active = self.tabs.active().map(|tab| tab.session);
         let spaces = Rc::clone(&self.sidebar.spaces);
         let cut = Arc::clone(snapshot);
@@ -546,7 +551,8 @@ impl SessionWindow {
         .min_h_0();
         let active_end = self.sidebar.groups.active_len();
         let settled_count = self.sidebar.groups.count(Group::Settled);
-        let unreported = self.sidebar.groups.count(Group::Unreported);
+        let groups = self.sidebar.groups;
+        let projects = self.sidebar.spaces.first.len();
         let idle = self.sidebar.counts.idle_sessions;
         let cursor = self
             .sidebar
@@ -565,19 +571,7 @@ impl SessionWindow {
                 let row = rows[index];
                 let mut item = div().w_full().px(SM);
                 if !settled && (index == 0 || rows[index - 1].group != row.group) {
-                    let label = match row.group {
-                        Group::Pinned => Some("Pinned".into()),
-                        Group::Waiting => Some("Needs you".into()),
-                        Group::Unreported if unreported == idle => Some(format!("Idle  {idle}")),
-                        Group::Unreported => Some(format!(
-                            "Idle  {idle}  ·  Unclassified  {}",
-                            unreported - idle
-                        )),
-                        _ => None,
-                    };
-                    if let Some(label) = label {
-                        item = item.child(group_label(label, c));
-                    }
+                    item = item.child(group_label(groups.heading(row.group, idle), c));
                 }
                 let now = now_ms();
                 let timestamp = if settled {
@@ -589,140 +583,137 @@ impl SessionWindow {
                 if let Some((next, now)) = next.zip(now) {
                     clock.observe(next, now, &this, cx);
                 }
-                item.child(session_row(row, &snapshot, c, active, cursor, label, &this))
-                    .into_any_element()
+                item.child(session_row(
+                    row, &snapshot, c, active, cursor, label, live, &this,
+                ))
+                .into_any_element()
             })
             .flex_1()
             .min_h_0()
         };
         let active_rows = make_list(self.sidebar.list.clone(), false);
         let settled_rows = make_list(self.sidebar.settled_list.clone(), true);
-        let half = || div().flex_1().min_h_0().flex().flex_col().overflow_hidden();
-        rail.child(
-            half()
-                .child(section("Spaces", c).child(new))
-                .child(space_list),
-        )
-        .child(
-            half()
-                .border_t_1()
-                .border_color(rgb(c.edge))
-                .child(drop_header(false, c, cx))
-                .child(active_rows),
-        )
-        .child(
-            div()
-                .flex_none()
-                .border_t_1()
-                .border_color(rgb(c.edge))
-                .child(drop_header(true, c, cx))
-                .when(settled_count > 0, |area| {
-                    area.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .h((ROW * settled_count.min(4) as f32)
-                                .min(window.viewport_size().height * 0.2))
-                            .child(settled_rows),
-                    )
-                }),
-        )
-        .children(self.settlement_undo(snapshot, c, cx))
-        .children(self.settlement_menu(snapshot, c, cx))
-        .child(
-            div()
-                .flex_none()
-                .py(XS)
-                .border_t_1()
-                .border_color(rgb(c.edge))
-                .child(
-                    crate::chrome::action("desktop-settings", c)
-                        .debug_selector(|| "sidebar-settings".into())
-                        .w_full()
-                        .h(FOOTER)
-                        .px(LG)
-                        .gap(SM)
-                        .child(icon(Icon::Settings, c.muted))
-                        .child("Settings")
-                        // Keep the prior pane's keyboard target for Close; the
-                        // rail normally takes focus during mouse-down.
-                        .on_mouse_down(gpui::MouseButton::Left, |_, w, _| w.prevent_default())
-                        .on_click(cx.listener(|this, _, w, cx| this.show_settings(w, cx))),
-                ),
-        )
+        let projects_height = (HEADER + ROW * projects as f32)
+            .min(window.viewport_size().height * 0.32)
+            .max(HEADER);
+        panel
+            .child(
+                div()
+                    .flex_none()
+                    .h(projects_height)
+                    .flex()
+                    .flex_col()
+                    .child(section("Projects", projects, c))
+                    .child(space_list),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .debug_selector(|| "attention-section".into())
+                    .child(drop_header(false, active_end, c, cx))
+                    .child(active_rows),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .child(drop_header(true, settled_count, c, cx))
+                    .when(settled_count > 0, |area| {
+                        area.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .h((ROW * settled_count.min(4) as f32)
+                                    .min(window.viewport_size().height * 0.2))
+                                .child(settled_rows),
+                        )
+                    }),
+            )
+            .when(live, |r| {
+                r.children(self.settlement_undo(snapshot, c, cx))
+                    .children(self.settlement_menu(snapshot, c, cx))
+            })
+            .children(self.workspace_sidebar_panels(c, window, cx))
     }
 }
 
-fn section(label: &'static str, c: Chrome) -> Div {
+fn section(label: &'static str, count: usize, c: Chrome) -> Div {
     div()
         .h(HEADER)
         .flex_none()
-        .pl(LG)
-        .pr(MD)
+        .mx(SM)
+        .px(SM)
+        .rounded(SM)
         .flex()
         .items_center()
         .justify_between()
-        .text_size(MICRO)
-        .text_color(rgb(c.muted))
-        .child(label)
+        .gap(SM)
+        .text_size(CAPTION)
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(rgb(c.ink))
+        .child(div().min_w_0().truncate().child(label))
+        .child(
+            div()
+                .flex_none()
+                .rounded_full()
+                .px(XS)
+                .bg(tint(c.ink, 0.07))
+                .text_size(MICRO)
+                .text_color(rgb(c.muted))
+                .child(count.to_string()),
+        )
 }
 
 fn group_label(label: impl IntoElement, c: Chrome) -> Div {
     div()
-        .h(ROW)
+        .h(XL)
         .px(SM)
         .flex()
         .items_center()
+        .font_weight(gpui::FontWeight::MEDIUM)
         .text_size(MICRO)
         .text_color(rgb(c.muted))
-        .child(label)
+        .child(div().min_w_0().truncate().child(label))
+}
+
+fn sidebar_row(id: impl Into<gpui::ElementId>, selected: bool, c: Chrome) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(ROW)
+        .w_full()
+        .px(SM)
+        .flex()
+        .items_center()
+        .rounded(SM)
+        .border_1()
+        .border_color(tint(c.edge, 0.))
+        .cursor_pointer()
+        .when(selected, |r| {
+            r.bg(tint(c.selected, 0.8))
+                .border_color(hairline(c))
+                .shadow_sm()
+        })
+        .hover(move |r| r.bg(tint(c.selected, 0.72)))
 }
 
 fn space_row(cut: &Arc<SessionSnapshot>, index: usize, selected: bool, c: Chrome) -> Stateful<Div> {
     let session = &cut.sessions[index];
     let dir = directory(cut, index, session.pane);
     let tip = Arc::clone(cut);
-    div()
-        .id(("sidebar-space", session.id))
-        .h(ROW)
-        .px(SM)
+    sidebar_row(("sidebar-space", session.id), selected, c)
         .gap(SM)
-        .flex()
-        .items_center()
-        .rounded(RADIUS)
-        .cursor_pointer()
-        .when(selected, |r| r.bg(rgb(c.selected)))
-        .hover(move |r| r.bg(rgb(c.selected)))
-        .child(
-            div()
-                .size(LINE)
-                .flex_none()
-                .rounded(RADIUS)
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(rgb(c.teal))
-                .child(icon(Icon::Folder, c.strip)),
-        )
-        .when_some(dir, |r, path| {
-            r.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(CAPTION)
-                    .text_color(rgb(c.ink))
-                    .child(short_dir(path).into_owned()),
-            )
-        })
+        .child(icon(Icon::Folder, if selected { c.ink } else { c.muted }))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(MICRO)
-                .text_color(rgb(c.muted))
-                .child(session.name.clone()),
+                .text_size(CAPTION)
+                .text_color(rgb(c.ink))
+                .child(dir.map_or_else(|| session.name.clone(), |p| short_dir(p).into_owned())),
         )
         .tooltip(move |_, cx| {
             let s = &tip.sessions[index];
@@ -743,6 +734,7 @@ fn session_row(
     active: Option<u64>,
     cursor: Option<u64>,
     age: Option<String>,
+    live: bool,
     view: &WeakEntity<SessionWindow>,
 ) -> Stateful<Div> {
     let (status, color) = c.activity(row.state);
@@ -766,25 +758,20 @@ fn session_row(
         status
     };
     let open = view.clone();
-    div()
-        .id(("sidebar-session", row.session))
-        .h(ROW)
-        .w_full()
-        .px(SM)
-        .flex()
-        .items_center()
-        .gap(XS)
-        .rounded(RADIUS)
-        .cursor_pointer()
-        .when(active == Some(row.session), |r| r.bg(rgb(c.selected)))
-        .when(cursor == Some(row.session), |r| {
-            r.border_1().border_color(rgb(c.focus))
-        })
-        .hover(move |r| r.bg(rgb(c.selected)))
-        .on_click(move |_, w, cx| {
-            let _ = open.update(cx, |this, cx| this.open_entry(row, w, cx));
-        })
-        .on_drag(
+    sidebar_row(
+        ("sidebar-session", row.session),
+        active == Some(row.session),
+        c,
+    )
+    .gap(XS)
+    .when(cursor == Some(row.session), |r| {
+        r.border_color(rgb(c.focus))
+    })
+    .on_click(move |_, w, cx| {
+        let _ = open.update(cx, |this, cx| this.open_entry(row, w, cx));
+    })
+    .when(live, |r| {
+        r.on_drag(
             SessionDrag {
                 session: row.session,
                 settled,
@@ -793,48 +780,51 @@ fn session_row(
             },
             |drag, _, _, cx| cx.new(|_| drag.clone()),
         )
-        .tooltip(move |_, cx| {
-            let mut text = format!(
-                "{} · {} · {status}",
-                tip.sessions[row.index].name,
-                row.harness(&tip)
-            );
-            if let Some(path) = directory(&tip, row.index, row.pane) {
-                text.push_str(&format!("\n{}", path.display()));
-            }
-            hint(text, cx)
-        })
-        .child(icon(
-            if configured || row.state.is_some() {
-                Icon::Agent
-            } else {
-                Icon::Terminal
-            },
-            c.ink,
-        ))
-        .child(
+    })
+    .tooltip(move |_, cx| {
+        let mut text = format!(
+            "{} · {} · {status}",
+            tip.sessions[row.index].name,
+            row.harness(&tip)
+        );
+        if let Some(path) = directory(&tip, row.index, row.pane) {
+            text.push_str(&format!("\n{}", path.display()));
+        }
+        hint(text, cx)
+    })
+    .child(icon(
+        if configured || row.state.is_some() {
+            Icon::Agent
+        } else {
+            Icon::Terminal
+        },
+        c.muted,
+    ))
+    .child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_size(CAPTION)
+            .text_color(rgb(c.ink))
+            .child(session.name.clone()),
+    )
+    .when_some(age, |r, age| {
+        r.child(
             div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(CAPTION)
-                .text_color(rgb(c.ink))
-                .child(title),
+                .flex_none()
+                .font_family(FAMILY)
+                .text_size(MICRO)
+                .text_color(rgb(c.muted))
+                .child(age),
         )
-        .when_some(age, |r, age| {
-            r.child(
-                div()
-                    .flex_none()
-                    .font_family(FAMILY)
-                    .text_size(MICRO)
-                    .text_color(rgb(c.muted))
-                    .child(age),
-            )
-        })
-        .when(!settled, |r| {
-            r.child(activity_dot(color, row.state.is_some()))
-        })
-        .child(settlement::menu_button(row.session, view, c))
+    })
+    .when(!settled, |r| {
+        r.child(activity_dot(color, row.state.is_some()))
+    })
+    .when(live, |r| {
+        r.child(settlement::menu_button(row.session, view, c))
+    })
 }
 
 #[cfg(test)]

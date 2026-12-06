@@ -9,8 +9,6 @@ use gpui::{
 use super::layout::tone;
 use crate::chrome::{Chrome, FAMILY, HAIR, LINE, XS};
 
-const C: Chrome = Chrome::DARK;
-
 /// A split surrogate is not a byte boundary. Never index a Rust string with a
 /// producer's JavaScript offset, even if the offset happens to fit in usize.
 fn byte_at(text: &str, units: usize) -> Option<usize> {
@@ -24,14 +22,14 @@ fn byte_at(text: &str, units: usize) -> Option<usize> {
     (left == 0).then_some(text.len())
 }
 
-fn ink(s: &str) -> Option<u32> {
+fn ink(s: &str, palette: Chrome) -> Option<u32> {
     s.strip_prefix('#')
         .filter(|hex| hex.len() == 6)
         .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-        .or_else(|| tone(s))
+        .or_else(|| tone(s, palette))
 }
 
-fn format(style: &str) -> HighlightStyle {
+fn format(style: &str, palette: Chrome) -> HighlightStyle {
     let mut h = HighlightStyle::default();
     for token in style.split_whitespace() {
         match token {
@@ -44,7 +42,7 @@ fn format(style: &str) -> HighlightStyle {
                 })
             }
             _ => {
-                if let Some(c) = ink(token) {
+                if let Some(c) = ink(token, palette) {
                     h.color = Some(rgb(c).into());
                 }
             }
@@ -53,9 +51,9 @@ fn format(style: &str) -> HighlightStyle {
     h
 }
 
-fn highlight(s: &SpanStyle) -> HighlightStyle {
-    let mut h = format(s.style.as_deref().unwrap_or_default());
-    if let Some(c) = s.color.as_deref().and_then(ink) {
+fn highlight(s: &SpanStyle, palette: Chrome) -> HighlightStyle {
+    let mut h = format(s.style.as_deref().unwrap_or_default(), palette);
+    if let Some(c) = s.color.as_deref().and_then(|s| ink(s, palette)) {
         h.color = Some(rgb(c).into());
     }
     if s.link.is_some() {
@@ -92,6 +90,7 @@ fn append_span(out: &mut String, span: &Span) {
 }
 
 pub(super) fn rich(
+    palette: Chrome,
     plain: Option<&str>,
     spans: Option<&[Span]>,
     marks: Option<&[Span]>,
@@ -108,7 +107,7 @@ pub(super) fn rich(
     for span in spans {
         let start = source.len();
         append_span(&mut source, span);
-        let h = highlight(&span.format);
+        let h = highlight(&span.format, palette);
         if h != HighlightStyle::default() {
             runs.push((start..source.len(), h));
         }
@@ -123,7 +122,7 @@ pub(super) fn rich(
         let marked = marks.iter().filter_map(|s| {
             let a = byte_at(&source, s.format.from?)?;
             let b = byte_at(&source, s.format.to?)?;
-            Some((a..b, highlight(&s.format)))
+            Some((a..b, highlight(&s.format, palette)))
         });
         runs = combine_highlights(runs, marked).collect();
     }
@@ -151,7 +150,7 @@ fn selection(source: &str, e: &EditorState) -> (Option<usize>, Option<Range<usiz
     (head, selection)
 }
 
-pub(super) fn editor(node: &UiNode, e: &EditorState, focused: bool) -> AnyElement {
+pub(super) fn editor(palette: Chrome, node: &UiNode, e: &EditorState, focused: bool) -> AnyElement {
     let source = node.content.text.as_deref().unwrap_or_default();
     let (cursor, selection) = selection(source, e);
     let ghost = e.ghost.as_deref().unwrap_or_default();
@@ -167,7 +166,7 @@ pub(super) fn editor(node: &UiNode, e: &EditorState, focused: bool) -> AnyElemen
         accents.push((
             source.len()..value.len(),
             HighlightStyle {
-                color: Some(rgb(C.muted).into()),
+                color: Some(rgb(palette.muted).into()),
                 ..Default::default()
             },
         ));
@@ -176,7 +175,7 @@ pub(super) fn editor(node: &UiNode, e: &EditorState, focused: bool) -> AnyElemen
         accents.push((
             range,
             HighlightStyle {
-                background_color: Some(Hsla::from(rgb(C.focus)).opacity(0.36)),
+                background_color: Some(Hsla::from(rgb(palette.focus)).opacity(0.36)),
                 ..Default::default()
             },
         ));
@@ -189,7 +188,7 @@ pub(super) fn editor(node: &UiNode, e: &EditorState, focused: bool) -> AnyElemen
         .filter_map(|d| {
             Some((
                 byte_at(source, d.from)?..byte_at(source, d.to)?,
-                format(&d.style),
+                format(&d.style, palette),
             ))
         });
     // Give the empty, focused field a real line for TextLayout to locate the caret on.
@@ -207,7 +206,7 @@ pub(super) fn editor(node: &UiNode, e: &EditorState, focused: bool) -> AnyElemen
                     if let Some(pos) = layout.position_for_index(head) {
                         window.paint_quad(fill(
                             Bounds::new(pos, size(HAIR, layout.line_height())),
-                            rgb(C.attention),
+                            rgb(palette.attention),
                         ));
                     }
                 },
@@ -218,7 +217,7 @@ pub(super) fn editor(node: &UiNode, e: &EditorState, focused: bool) -> AnyElemen
     }
     let mut line = div().id(("editor-line", node.id)).min_w_0().flex().gap(XS);
     if let Some(prompt) = e.prompt.as_ref().filter(|s| !s.is_empty()) {
-        line = line.child(div().text_color(rgb(C.muted)).child(prompt.clone()));
+        line = line.child(div().text_color(rgb(palette.muted)).child(prompt.clone()));
     }
     if let Some(n) = e.max_lines.filter(|&n| n > 0) {
         line = line.max_h(LINE * n as f32).overflow_y_scroll();
@@ -247,6 +246,15 @@ mod tests {
         span.format.style = None;
         append_span(&mut display, &span);
         assert_eq!(display, span.text);
+    }
+
+    #[test]
+    fn semantic_span_colors_follow_appearance_but_explicit_ink_survives_it() {
+        let explicit = format!("#{:06x}", Chrome::DARK.accent);
+        for palette in [Chrome::LIGHT, Chrome::DARK] {
+            assert_eq!(ink("warning", palette), Some(palette.attention));
+            assert_eq!(ink(&explicit, palette), Some(Chrome::DARK.accent));
+        }
     }
 
     #[test]

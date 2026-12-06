@@ -20,16 +20,54 @@ use cap_std::{ambient_authority, fs::Dir};
 
 use self::{
     package::Input,
-    policy::{ModPolicy, PolicyStore},
+    policy::{ModPolicy, PolicyStore, Shortcuts},
 };
 use crate::api::Permission;
 
 pub(crate) use package::Package;
-pub(crate) use policy::Policy;
+pub(crate) use policy::{Overrides, Policy};
 
 const MAX_ENTRIES: usize = 128;
 const PACKAGES: &str = "plugins";
 const CONTROL: &str = "plugin-host";
+
+pub(crate) fn check_package(folder: &Path) -> Result<Package> {
+    let parent = Dir::open_ambient_dir(
+        folder.parent().context("missing package parent")?,
+        ambient_authority(),
+    )?;
+    Ok(
+        Input::open(&parent, folder.file_name().context("missing package name")?)?
+            .context("not a package")?
+            .read()?
+            .package,
+    )
+}
+
+/// Inspect the same no-follow inputs as discovery, without reconciling
+/// policy or running guest code. A deleted/edited package cannot supply old
+/// registrations to an offline layout check.
+pub(crate) fn provider_generation(root: &Dir, id: &str, path: &Path) -> Result<String> {
+    if let Some(slug) = id.strip_prefix("mod:") {
+        ensure!(crate::api::valid_id(slug), "invalid mod id");
+        let dir = files::open_dir(root, "mods".as_ref())?;
+        let text = files::text(&dir, format!("{slug}.js").as_ref(), package::MAX_SOURCE)?;
+        return Ok(crate::validation::digest(text.as_bytes()));
+    }
+    let Some(std::path::Component::Normal(name)) = path.components().next() else {
+        bail!("invalid package path");
+    };
+    let dir = files::open_dir(root, PACKAGES.as_ref())?;
+    let package = Input::open(&dir, name)?
+        .context("missing provider")?
+        .read()?
+        .package;
+    ensure!(
+        package.id == id && package.relative_path == path,
+        "provider changed"
+    );
+    Ok(package.fingerprint)
+}
 
 pub(crate) struct Discovery {
     pub packages: BTreeMap<String, Package>,
@@ -43,6 +81,7 @@ pub(crate) struct Catalog {
     store: PathBuf,
     policy: PolicyStore,
     mod_policy: Option<ModPolicy>,
+    shortcuts: Shortcuts,
     _lease: fs::File,
 }
 
@@ -58,19 +97,46 @@ impl Catalog {
         files::directory(&control, "storage", true)?;
         let store = root.join(CONTROL).join("storage");
         let policy = PolicyStore::open(&control)?;
+        let shortcuts = Shortcuts::open(&control)?;
         Ok(Self {
             root,
             config,
             control,
             store,
             policy,
+            shortcuts,
             mod_policy: None,
             _lease: lease,
         })
     }
 
+    pub(crate) fn control(&self) -> &Dir {
+        &self.control
+    }
+
+    pub(crate) fn root_dir(&self) -> &Dir {
+        &self.config
+    }
+
     pub(crate) fn state_dir(&self) -> &Path {
         &self.store
+    }
+
+    pub(crate) fn shortcuts(&self, id: &str) -> Option<&Overrides> {
+        self.shortcuts.get(id)
+    }
+
+    pub(crate) fn shortcut_owner(&self, key: &str) -> Option<&str> {
+        self.shortcuts.owner(key)
+    }
+
+    pub(crate) fn publish_shortcuts(
+        &mut self,
+        id: &str,
+        prefs: Option<Overrides>,
+        keys: Option<&BTreeMap<String, String>>,
+    ) -> Result<()> {
+        self.shortcuts.publish(&self.control, id, prefs, keys)
     }
 
     pub(crate) fn reconcile_mods(&mut self, present: impl Fn(&str) -> bool) -> Result<()> {

@@ -1,6 +1,6 @@
 //! Project a validated window document into chrome and slots. The document
 //! positions the existing entities; it does not own sessions or terminal tiles.
-use astynomux_plugins::window_config::{Flow, Slot, TabEdge};
+use astynomux_plugins::window_config::{AgentBoard, Flow, Slot, TabEdge};
 use gpui::{AnyElement, WindowControlArea};
 
 use super::*;
@@ -49,20 +49,29 @@ impl SessionWindow {
         if self.plugins.issue().is_some() {
             chrome += FOOTER;
         }
-        let sidebar = self.plugins.has_space() || matches!(self.view, SessionView::Ready(_));
-        let rail = if sidebar {
-            sidebar_width(viewport.width)
-        } else {
-            px(0.)
-        };
+        if !self.plugins.snapshot().validation.is_empty() {
+            chrome += FOOTER * 2.;
+        }
+        let sidebar = self.plugins.has_space() || self.view.snapshot().is_some();
+        let navigation = crate::geometry::rail_width(viewport.width)
+            + if sidebar {
+                sidebar_width(viewport.width)
+            } else {
+                px(0.)
+            };
         SlotSizes::new(
             size(
-                viewport.width - rail,
+                viewport.width - navigation,
                 (viewport.height - chrome).max(px(0.)),
             ),
             self.plugins.layout().pane_grid.axis,
             panels,
             browser,
+            if matches!(self.view, SessionView::Ready(_)) {
+                self.plugins.layout().pane_grid.agent_board
+            } else {
+                AgentBoard::Hidden
+            },
         )
     }
 
@@ -128,6 +137,14 @@ impl SessionWindow {
                     ),
             );
         }
+        if !self.plugins.snapshot().validation.is_empty() {
+            page = page.child(
+                self.validation_notices(c, cx)
+                    .h(FOOTER * 2.)
+                    .flex_none()
+                    .bg(rgb(c.strip)),
+            );
+        }
         page = page.child(self.live_workspace(c, w, cx));
         if !top {
             page = page.child(self.tab_bar(c, w, cx));
@@ -186,8 +203,13 @@ impl SessionWindow {
                     );
                     if session_workspace {
                         for (spec, pane) in self.plugins.tiled_panes() {
-                            let card =
-                                plugin_ui::pane_card(gpui::SharedString::new(spec), pane, c, cx);
+                            let card = plugin_ui::pane_card(
+                                gpui::SharedString::new(spec),
+                                pane,
+                                &self.plugins.status,
+                                c,
+                                cx,
+                            );
                             group = group.child(frame().child(card));
                             tile_count += 1;
                         }
@@ -203,20 +225,24 @@ impl SessionWindow {
             };
         }
         let measured = self.measured_slot.clone();
-        let grid = self.visible_grid();
         let expected = session_extent(sizes.grid, pane_grid.axis, tile_count);
-        let body = body.on_children_prepainted(move |bounds, w, cx| {
+        let body = body.on_children_prepainted(move |bounds, _, _| {
             let actual = bounds[grid_index].size;
             measured.set(Some((expected, actual)));
-            if let Some(grid) = &grid
-                && grid.read(cx).viewport() != Some(actual)
-            {
-                let weak = grid.downgrade();
-                w.on_next_frame(move |w, cx| {
-                    let _ = weak.update(cx, |g, cx| g.set_viewport(actual, w, cx));
-                });
-            }
         });
+        let body = match (&self.view, pane_grid.agent_board) {
+            (SessionView::Ready(snapshot), position @ (AgentBoard::Above | AgentBoard::Below)) => {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .when(position == AgentBoard::Below, |d| d.flex_col_reverse())
+                    .child(self.agent_board(snapshot, sizes.board, c, cx))
+                    .child(body)
+            }
+            _ => body,
+        };
         let ready = matches!(self.view, SessionView::Ready(_));
         let footer = if ready || self.plugins.has_space() {
             self.app_bar(c, cx)
@@ -249,14 +275,20 @@ impl SessionWindow {
         let mut row = div()
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .flex()
             .when(self.plugins.sidebar_right(), |r| r.flex_row_reverse());
         if self.plugins.has_space() {
             row = row.child(self.plugin_sidebar(c, w, cx));
-        } else if let SessionView::Ready(snapshot) = &self.view {
+        } else if let Some(snapshot) = self.view.snapshot() {
             row = row.child(self.session_sidebar(snapshot, c, w, cx));
         }
-        row.child(workspace)
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .child(self.navigation_rail(c, w, cx))
+            .child(row.child(workspace))
     }
 
     fn session_surface(&self, c: Chrome, cx: &mut Context<Self>) -> AnyElement {
@@ -264,11 +296,37 @@ impl SessionWindow {
             return pane.into_any_element();
         }
         let snapshot = match &self.view {
+            SessionView::Offline { status, .. } => {
+                let mut history = div().size_full().min_h_0().flex().flex_col().child(
+                    div()
+                        .px(MD)
+                        .py(XS)
+                        .text_size(CAPTION)
+                        .text_color(rgb(c.attention))
+                        .child(self.view.offline_notice().unwrap())
+                        .when(!status.retrying(), |notice| {
+                            notice.child(self.reconnect_button("Retry", c, cx))
+                        }),
+                );
+                if let Some(tab) = self.tabs.active() {
+                    history = history.child(div().flex_1().min_h_0().child(tab.view.grid.clone()));
+                }
+                return history.into_any_element();
+            }
+            SessionView::Ended => {
+                return div()
+                    .m_auto()
+                    .child("Session stream ended")
+                    .into_any_element();
+            }
             SessionView::Connecting => {
+                if let Some(prompt) = &self.trust {
+                    return self.host_key_prompt(prompt, c, cx).into_any_element();
+                }
                 return div()
                     .m_auto()
                     .text_color(rgb(c.muted))
-                    .child("Connecting to daemon…")
+                    .child(format!("Connecting to {}…", self.scope.label()))
                     .into_any_element();
             }
             SessionView::Unavailable(message) => {
@@ -282,38 +340,36 @@ impl SessionWindow {
                         div()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(c.error))
-                            .child("Daemon unavailable"),
+                            .child(format!("{} unavailable", self.scope.label())),
                     )
                     .child(div().mt(XS).text_color(rgb(c.muted)).child(message.clone()))
+                    .child(
+                        div()
+                            .mt(SM)
+                            .flex()
+                            .flex_wrap()
+                            .gap(SM)
+                            .child(self.reconnect_button("Retry", c, cx))
+                            .child(
+                                chrome::button("Choose host", c)
+                                    .on_click(cx.listener(|this, _, w, cx| this.show_hosts(w, cx))),
+                            ),
+                    )
                     .into_any_element();
             }
             SessionView::Ready(snapshot) => snapshot,
         };
-        if let Some(tab) = self.tabs.active().filter(|_| self.task_open) {
-            tab.view.task.clone().into_any_element()
+        if let Some(task) = self
+            .tabs
+            .active()
+            .filter(|_| self.task_open)
+            .and_then(|tab| tab.view.task.as_ref())
+        {
+            task.clone().into_any_element()
         } else if let Some(grid) = self.visible_grid() {
             grid.into_any_element()
-        } else if snapshot.sessions.is_empty() {
-            div()
-                .m_auto()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(SM)
-                .child(icon(Icon::Terminal, c.faint))
-                .child("No sessions")
-                .child(
-                    chrome::button("New terminal tab", c)
-                        .bg(rgb(c.selected))
-                        .on_click(cx.listener(|this, _, w, cx| this.new_tab(w, cx))),
-                )
-                .into_any_element()
         } else {
-            div()
-                .m_auto()
-                .text_color(rgb(c.muted))
-                .child("Choose a session in the sidebar")
-                .into_any_element()
+            self.session_overview(snapshot, c, cx).into_any_element()
         }
     }
 }

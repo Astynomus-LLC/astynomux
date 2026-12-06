@@ -6,18 +6,12 @@ use tokio::{sync::watch, time};
 
 use crate::{
     DaemonClient,
-    connection::{RECONNECT_DELAY, peer_error, receive, recoverable},
+    connection::{WatchRetry, WatchView, peer_error, receive, recoverable},
     surface::{UiTree, ViewportHint},
 };
 
 /// The tree subscription is independent of the terminal row attachment.
-#[derive(Debug)]
-pub enum TreeView {
-    Connecting,
-    Ready(TreeCut),
-    Unavailable(String),
-    Ended,
-}
+pub type TreeView = WatchView<TreeCut>;
 
 /// Complete materialization; receivers may skip revisions. Keep watch borrows
 /// short and retain individual node Arcs, not the entire tree, for later use.
@@ -89,11 +83,9 @@ impl fmt::Display for InvalidStream {
 }
 
 impl DaemonClient {
-    /// Watch exactly this pane. Disconnect, lag, or a malformed stream drops
-    /// the entire cut before a fresh subscription. As with row attachments,
-    /// three malformed streams terminate the watch. Ended and explicit peer
-    /// rejection (other than lag) never rebind. Dropping all receivers cancels
-    /// an in-flight read or reconnect and closes only this subscription.
+    /// Watch exactly this pane. Reattach from a complete tree after recoverable
+    /// transport loss or lag. Only local watches retry malformed streams.
+    /// Ended and explicit rejection (other than lag) never rebind.
     pub async fn watch_tree(
         &self,
         session: u64,
@@ -109,39 +101,24 @@ impl DaemonClient {
         });
         let follow = async {
             let mut generation = 0;
-            let mut invalid_streams = 0;
+            let mut retry = self.watch_retry();
             loop {
                 let error = match self
-                    .follow_tree((session, pane), updates, &mut generation)
+                    .follow_tree((session, pane), updates, &mut generation, &mut retry)
                     .await
                 {
                     Ok(()) => return Ok(()),
                     Err(e) => e.context(format!("watch tree session {session} pane {pane}")),
                 };
-                let retry = if recoverable(&error) || peer_error(&error, "event_lagged") {
-                    true
-                } else if error.is::<InvalidStream>()
+                let transient = recoverable(&error) || peer_error(&error, "event_lagged");
+                let malformed = error.is::<InvalidStream>()
                     || error
                         .downcast_ref::<ProtocolError>()
-                        .is_some_and(|e| e.code == "invalid_message")
-                {
-                    invalid_streams += 1;
-                    invalid_streams < 3
-                } else {
-                    false
-                };
-                let reason = format!("{error:#}");
-                updates.send_if_modified(|view| {
-                    if matches!(view, TreeView::Unavailable(old) if *old == reason) {
-                        return false;
-                    }
-                    *view = TreeView::Unavailable(reason);
-                    true
-                });
-                if !retry {
+                        .is_some_and(|e| e.code == "invalid_message");
+                let Some(delay) = retry.failed(updates, &error, transient, malformed) else {
                     return Err(error);
-                }
-                time::sleep(RECONNECT_DELAY).await;
+                };
+                time::sleep(delay).await;
             }
         };
         tokio::select! {
@@ -156,6 +133,7 @@ impl DaemonClient {
         target: (u64, u64),
         updates: &watch::Sender<TreeView>,
         generation: &mut u64,
+        retry: &mut WatchRetry,
     ) -> Result<()> {
         let (mut reader, mut reply) = self
             .open(Request::SubscribeTree {
@@ -179,6 +157,7 @@ impl DaemonClient {
                         tree,
                         hints: Vec::new(),
                     }));
+                    retry.attached();
                     first = false;
                 }
                 Reply::TreeUpdate {

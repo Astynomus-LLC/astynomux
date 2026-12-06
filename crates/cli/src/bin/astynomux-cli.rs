@@ -8,6 +8,8 @@ mod display;
 mod events;
 #[path = "client/orchestration.rs"]
 mod orchestration;
+#[path = "client/ssh_stdio.rs"]
+mod ssh_stdio;
 #[path = "client/tty.rs"]
 mod tty;
 
@@ -46,6 +48,9 @@ Usage: astynomux-cli [--config PATH] COMMAND
   receive SESSION [AFTER]
   wait-report COORDINATOR HELPER [AFTER]
   schedules
+  ssh-stdio              (SSH exec bridge; protocol bytes on stdin/stdout)
+  relay-keygen OWN.spki  (generate in the OS keychain; export only the public key)
+  relay-serve HOST:PORT OWN.spki PEER.spki  (outbound bridge to this daemon)
 
 Inside a pane, `self` stands for its session ID.
   browser GRANT read|reload|navigate [PATH-OR-SAME-ORIGIN-URL]  (shared preview; browser --help)
@@ -167,6 +172,17 @@ async fn run() -> Result<()> {
         );
         return orchestration::helper_ingress(&command, args).await;
     }
+    if command == "relay-keygen" {
+        let path = PathBuf::from(args.next().context(USAGE)?);
+        ensure!(args.next().is_none(), "{USAGE}");
+        let fp = astynomux_client::keys::generate()?;
+        if let Err(error) = astynomux_client::keys::export_public(&fp, &path) {
+            astynomux_client::keys::remove(&fp).context("could not remove unexported identity")?;
+            return Err(error);
+        }
+        println!("{fp}");
+        return Ok(());
+    }
     let socket = match (
         config.as_deref(),
         std::env::var_os(astynomux_core::CONTROL_SOCKET_ENV),
@@ -175,6 +191,17 @@ async fn run() -> Result<()> {
         (path, _) => Config::load(path)?.socket_path,
     };
     match command.as_str() {
+        "relay-serve" => {
+            let address = text(args.next().context(USAGE)?)?;
+            let own = PathBuf::from(args.next().context(USAGE)?);
+            let peer = PathBuf::from(args.next().context(USAGE)?);
+            ensure!(args.next().is_none(), "{USAGE}");
+            astynomux_client::serve_relay(&address, &own, &peer, &socket).await?;
+        }
+        "ssh-stdio" => {
+            ensure!(args.next().is_none(), "{USAGE}");
+            ssh_stdio::bridge(&socket).await?;
+        }
         "watch" => {
             ensure!(args.next().is_none(), "{USAGE}");
             events::watch(&socket).await?;

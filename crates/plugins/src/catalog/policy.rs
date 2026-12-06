@@ -9,11 +9,12 @@ use cap_std::fs::Dir;
 use serde::{Deserialize, Serialize};
 
 use super::{MAX_ENTRIES, Package, files};
-use crate::api::{Permission, valid_id};
+use crate::api::{Permission, valid_id, valid_shortcut};
 
 const POLICY: &str = "policy.json";
 const PENDING: &str = "policy.pending";
 const MODS: &str = "enabled-mods.json";
+const SHORTCUTS: &str = "shortcuts.json";
 const MAX_POLICY: usize = 64 * 1024;
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +63,84 @@ fn replace(control: &Dir, name: &str, bytes: &[u8]) -> Result<()> {
     files::write_new(control, PENDING, bytes)?;
     control.rename(PENDING, control, name)?;
     Ok(())
+}
+
+/// Command ID → replacement chord. A present null unbinds the command;
+/// a missing record follows the currently installed script's defaults.
+pub(crate) type Overrides = BTreeMap<String, Option<String>>;
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Shortcuts {
+    overrides: BTreeMap<String, Overrides>,
+    // Retain the last accepted owner even while it isn't loaded. At most 35
+    // chords: startup order cannot transfer one to a previously refused guest.
+    owners: BTreeMap<String, String>,
+}
+
+impl Shortcuts {
+    pub(super) fn open(control: &Dir) -> Result<Self> {
+        let state: Self = read_policy(control, SHORTCUTS)?;
+        let valid_owner = |owner: &str| valid_id(owner.strip_prefix("mod:").unwrap_or(owner));
+        ensure!(
+            state.overrides.iter().all(|(owner, prefs)| {
+                valid_owner(owner)
+                    && prefs.iter().all(|(cmd, chord)| {
+                        valid_id(cmd) && chord.as_deref().is_none_or(valid_shortcut)
+                    })
+            }) && state
+                .owners
+                .iter()
+                .all(|(key, owner)| valid_shortcut(key) && valid_owner(owner)),
+            "invalid plugin-host/{SHORTCUTS}"
+        );
+        Ok(state)
+    }
+
+    pub(super) fn get(&self, id: &str) -> Option<&Overrides> {
+        self.overrides.get(id)
+    }
+
+    pub(super) fn owner(&self, key: &str) -> Option<&str> {
+        self.owners.get(key).map(String::as_str)
+    }
+
+    pub(super) fn publish(
+        &mut self,
+        control: &Dir,
+        id: &str,
+        prefs: Option<Overrides>,
+        keys: Option<&BTreeMap<String, String>>,
+    ) -> Result<()> {
+        let changed_prefs = prefs
+            .as_ref()
+            .is_some_and(|p| self.get(id).map_or(!p.is_empty(), |old| old != p));
+        let chords = keys.into_iter().flat_map(|keys| keys.keys());
+        if !changed_prefs && chords.clone().all(|key| self.owner(key) == Some(id)) {
+            return Ok(());
+        }
+        let mut next = self.clone();
+        if let Some(prefs) = prefs {
+            if prefs.is_empty() {
+                next.overrides.remove(id);
+            } else {
+                next.overrides.insert(id.into(), prefs);
+            }
+        }
+        for key in chords {
+            next.owners.insert(key.clone(), id.into());
+        }
+        let bytes = serde_json::to_vec(&next)?;
+        ensure!(
+            bytes.len() <= MAX_POLICY,
+            "shortcut preferences are too large"
+        );
+        replace(control, SHORTCUTS, &bytes)?;
+        *self = next;
+        // Rename committed the preference. Do not report a post-commit error
+        // as a rejected change and leave on-screen shortcuts behind the file.
+        Ok(())
+    }
 }
 
 /// No declaration, grants, or executable fingerprint: this is solely the

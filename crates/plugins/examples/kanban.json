@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "sidebar": "left",
+  "tabs": "top",
+  "pane_grid": {
+    "agent_board": "above",
+    "axis": "row",
+    "order": ["grid", "panels", "browser"]
+  },
+  "panels": ["*"]
+}

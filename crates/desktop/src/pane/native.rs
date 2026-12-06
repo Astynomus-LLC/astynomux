@@ -13,14 +13,14 @@ use astynomux_client::{
 use gpui::{AnyElement, Context, Hsla, div, prelude::*, px, relative, rgb};
 
 use super::TerminalPane;
-use crate::chrome::{BODY, CAPTION, CONVERSATION_WIDTH, Chrome, LG, LINE, MD, PANE_RADIUS, SM, XS};
+use crate::chrome::{BODY, CAPTION, CONVERSATION_WIDTH, LG, LINE, MD, PANE_RADIUS, SM, XS};
 use transcript::Transcript;
 
 #[derive(Default)]
 pub(super) struct NativeScene {
     transcript: Transcript,
     surface: Option<(u64, u64)>,
-    revision: Option<u64>,
+    revision: Option<(u64, bool)>,
 }
 
 /// A bare region column supplies the transcript's rows, not a single huge
@@ -79,7 +79,12 @@ fn within(tree: &UiTree, n: &UiNode, test: &impl Fn(&UiNode) -> bool) -> bool {
 }
 
 impl NativeScene {
-    pub(super) fn render(&mut self, cut: &TreeCut, cx: &mut Context<TerminalPane>) -> AnyElement {
+    pub(super) fn render(
+        &mut self,
+        cut: &TreeCut,
+        writable: bool,
+        cx: &mut Context<TerminalPane>,
+    ) -> AnyElement {
         let tree = cut
             .tree
             .as_ref()
@@ -91,8 +96,8 @@ impl NativeScene {
                 ..Self::default()
             };
         }
-        let changed = self.revision.replace(cut.revision) != Some(cut.revision);
-        let c = Chrome::DARK;
+        let previous = self.revision.replace((cut.revision, writable));
+        let c = crate::chrome::TrustedChrome::current(cx);
         let mut scene = div()
             .id(("native-tree", tree.id))
             .relative()
@@ -113,7 +118,7 @@ impl NativeScene {
         else {
             return scene.into_any_element();
         };
-        let enabled = !tree.suspended && root.content.disabled != Some(true);
+        let enabled = writable && !tree.suspended && root.content.disabled != Some(true);
         let screen = tree.mode == "screen";
         if screen && let Some(title) = tree.title.as_ref().filter(|s| !s.is_empty()) {
             scene = scene.child(
@@ -127,9 +132,15 @@ impl NativeScene {
                     .child(title.clone()),
             );
         }
-        if changed {
+        if previous != self.revision {
+            // Changing input availability is not another daemon viewport event.
+            let hints = if writable && previous.is_none_or(|(rev, _)| rev != cut.revision) {
+                cut.hints.as_slice()
+            } else {
+                &[]
+            };
             self.transcript
-                .sync(tree, main_rows(tree, root, enabled), &cut.hints);
+                .sync(tree, main_rows(tree, root, enabled), hints);
         }
         let welcome = !screen && self.transcript.welcome(tree);
         scene = scene.child(self.transcript.render(cut, tree, welcome, cx));

@@ -1,10 +1,12 @@
+mod longest_waiting;
+
 use super::*;
 use serde_json::json;
 use tempfile::TempDir;
 
 fn load(dir: &TempDir, source: &str) -> Result<Instance> {
     let broker = Broker::new("test", dir.path(), &Default::default(), &Default::default())?;
-    Instance::load(source, broker)
+    Instance::load(&dir.path().join("test.js"), source, broker)
 }
 
 #[test]
@@ -22,7 +24,7 @@ fn callbacks_cannot_register_or_acquire_ambient_authority() {
         });
     "#).unwrap();
     assert_eq!(
-        vm.invoke("probe", &Value::Null).unwrap(),
+        vm.invoke("probe", &Value::Null).unwrap().0,
         json!([
             1,
             "undefined",
@@ -39,6 +41,25 @@ fn callbacks_cannot_register_or_acquire_ambient_authority() {
     assert!(vm.invoke("late", &Value::Null).is_err());
     assert!(!vm.has_hooks());
     assert!(vm.next_tick().is_none());
+}
+
+#[test]
+fn checking_cannot_be_bypassed_by_recovering_a_dynamic_compiler() {
+    let dir = TempDir::new().unwrap();
+    let mut vm = load(&dir, r#"
+        api.commands.register("probe", "Probe", () => {
+            const cannotCompile = fn => {
+                const ctor = Object.getPrototypeOf(fn)["constr" + "uctor"];
+                return typeof ctor("return api") !== "function";
+            };
+            return [Object.hasOwn(globalThis, "api"), typeof eval, typeof Function,
+                [function(){}, function*(){}, async function(){}, async function*(){}].every(cannotCompile)];
+        });
+    "#).unwrap();
+    assert_eq!(
+        vm.invoke("probe", &Value::Null).unwrap().0,
+        json!([false, "undefined", "undefined", true])
+    );
 }
 
 #[test]
@@ -62,7 +83,7 @@ fn callbacks_publish_snapshots_and_expire_with_the_instance() {
     let late = vm.next_tick().unwrap() + Duration::from_secs(60);
     vm.tick(late).unwrap();
     vm.tick(late).unwrap();
-    assert_eq!(vm.invoke("current", &Value::Null).unwrap(), json!(5));
+    assert_eq!(vm.invoke("current", &Value::Null).unwrap().0, json!(5));
     assert_eq!(old.status["counter"].text, "0");
     assert_eq!(vm.contributions().status["counter"].text, "5");
     drop(vm);
@@ -95,7 +116,7 @@ fn reporting_throws_never_invokes_guest_getters_or_formatters() {
             .contains("plugin threw an exception")
     );
     assert_eq!(
-        vm.invoke("check", &Value::Null).unwrap(),
+        vm.invoke("check", &Value::Null).unwrap().0,
         json!({"calls": 0})
     );
 }
@@ -186,7 +207,7 @@ fn heap_and_stack_exhaustion_do_not_take_down_another_instance() {
     .unwrap();
     assert!(limited.invoke("large", &Value::Null).is_err());
     assert!(limited.invoke("deep", &Value::Null).is_err());
-    assert_eq!(other.invoke("answer", &Value::Null).unwrap(), json!(42));
+    assert_eq!(other.invoke("answer", &Value::Null).unwrap().0, json!(42));
 }
 
 #[test]
@@ -212,7 +233,7 @@ fn generated_reference_describes_every_callable_in_a_live_vm() {
     )
     .unwrap();
     let live: BTreeMap<String, usize> =
-        serde_json::from_value(vm.invoke("inspect", &Value::Null).unwrap()).unwrap();
+        serde_json::from_value(vm.invoke("inspect", &Value::Null).unwrap().0).unwrap();
     crate::reference::write_reference(dir.path()).unwrap();
     let reference = std::fs::read_to_string(dir.path().join("AGENTS.md")).unwrap();
     let mut documented = BTreeMap::new();
@@ -246,7 +267,7 @@ fn menus_resolve_local_forward_references_and_preserve_display_order() {
     assert_eq!(menu.title, "Tools");
     assert_eq!(menu.commands, ["second", "first"]);
     assert_eq!(
-        vm.invoke(&menu.commands[0], &Value::Null).unwrap(),
+        vm.invoke(&menu.commands[0], &Value::Null).unwrap().0,
         json!(2)
     );
 }
@@ -272,12 +293,10 @@ fn menus_reject_invalid_targets_before_activation() {
 }
 
 #[test]
-fn renderer_faults_replace_only_the_faulting_pane_and_recover() -> Result<()> {
+fn renderer_faults_stick_to_the_faulting_pane_while_siblings_continue() -> Result<()> {
     let dir = TempDir::new()?;
-    let mut vm = load(
-        &dir,
-        r#"
-        let mode = "throw", staleJobRan = false;
+    let source = r#"
+        let mode = "healthy", staleJobRan = false;
         api.events.subscribe(frame => { mode = frame.mode; });
         api.panes.registerRenderer("board", "Board", 1, () => {
           const chip = {type: "status_chip", state: "working"};
@@ -300,13 +319,9 @@ fn renderer_faults_replace_only_the_faulting_pane_and_recover() -> Result<()> {
         });
         api.panes.registerRenderer("sibling", "Sibling", 1, () => ({type: "text", text: mode}));
         api.status.register("stable", "Stable", "unchanged");
-        "#,
-    )?;
-    let initial = vm.contributions();
-    assert!(
-        matches!(&initial.panes["board"].view, View::RenderError { message } if message.contains("board fault"))
-    );
+        "#;
     for (mode, diagnostic) in [
+        ("throw", "board fault"),
         ("timeout", "deadline"),
         ("malformed", "idle"),
         ("wrong-shape", "state string"),
@@ -318,6 +333,7 @@ fn renderer_faults_replace_only_the_faulting_pane_and_recover() -> Result<()> {
         ("async", "asynchronous"),
         ("host-call", "host calls"),
     ] {
+        let mut vm = load(&dir, source)?;
         vm.event(&json!({"mode": mode}))?;
         let cut = vm.contributions();
         assert!(
@@ -327,12 +343,11 @@ fn renderer_faults_replace_only_the_faulting_pane_and_recover() -> Result<()> {
         );
         assert!(matches!(&cut.panes["sibling"].view, View::Text {text} if text == mode));
         assert_eq!(cut.status["stable"].text, "unchanged");
+        vm.event(&json!({"mode": "healthy"}))?;
+        let recovered = vm.contributions();
+        assert_eq!(recovered.panes["board"], cut.panes["board"]);
+        assert!(matches!(&recovered.panes["sibling"].view, View::Text {text} if text == "healthy"));
     }
-    vm.event(&json!({"mode": "healthy"}))?;
-    let cut = vm.contributions();
-    assert!(matches!(&cut.panes["board"].view, View::List { children }
-        if matches!(children.as_slice(), [View::Text { .. }, View::StatusChip { state: astynomux_client::AgentState::Working }])));
-    assert!(matches!(&initial.panes["sibling"].view, View::Text {text} if text == "throw"));
     Ok(())
 }
 
@@ -368,5 +383,97 @@ fn successful_command_and_timer_callbacks_refresh_the_renderer() -> Result<()> {
     assert!(
         matches!(&vm.contributions().panes["board"].view, View::Text { text } if text == "ticked")
     );
+    Ok(())
+}
+
+#[test]
+fn workspace_focus_requires_a_successful_user_command() -> Result<()> {
+    let dir = TempDir::new()?;
+    assert!(load(&dir, "api.workspace.focusSession('1')").is_err());
+    let mut vm = load(
+        &dir,
+        r#"
+        const focus = api.workspace.focusSession;
+        const outside = () => focus("1", "2");
+        api.events.subscribe(outside);
+        api.events.subscribeRoster(outside);
+        api.workspace.subscribeSelection(outside);
+        api.timers.every(1000, outside);
+        api.panes.registerRenderer("fault", "Fault", 1, outside);
+        api.commands.register("jump", "Jump", a => focus(...a));
+        api.commands.register("fail", "Fail", () => { outside(); throw Error("stopped"); });
+        api.commands.register("huge", "Huge", () => { outside(); return "x".repeat(300000); });
+        api.commands.register("noop", "No navigation", () => null);
+        "#,
+    )?;
+    assert!(matches!(
+        &vm.contributions().panes["fault"].view,
+        View::RenderError { .. }
+    ));
+    for result in [
+        vm.event(&Value::Null),
+        vm.roster(&json!([])),
+        vm.selection(None),
+        vm.tick(vm.next_tick().unwrap()),
+    ] {
+        assert!(result.unwrap_err().to_string().contains("user command"));
+    }
+    for args in [
+        json!([7]),
+        json!([null]),
+        json!([""]),
+        json!(["+7"]),
+        json!(["18446744073709551616"]),
+        json!(["7", 2]),
+        json!(["7", ""]),
+        json!(["7", null]),
+    ] {
+        assert!(vm.invoke("jump", &args).is_err(), "{args}");
+    }
+    for command in ["fail", "huge"] {
+        assert!(vm.invoke(command, &Value::Null).is_err());
+        assert_eq!(vm.invoke("noop", &Value::Null)?.1, None);
+    }
+    assert_eq!(
+        vm.invoke("jump", &json!([u64::MAX.to_string(), "9007199254740993"]))?
+            .1,
+        Some((u64::MAX, Some(9007199254740993)))
+    );
+    assert_eq!(vm.invoke("jump", &json!(["7"]))?.1, Some((7, None)));
+    Ok(())
+}
+
+#[test]
+fn pulse_wraps_without_rounding_daemon_ids_or_reusing_a_lost_cut() -> Result<()> {
+    let dir = TempDir::new()?;
+    let mut vm = load(&dir, include_str!("../../examples/session-pulse.js"))?;
+    let event = |session: u64, pane: u64| {
+        json!({
+            "session": session.to_string(), "pane": pane.to_string(),
+            "timestamp_ms": u64::MAX.to_string(), "state": "waiting_for_input"
+        })
+    };
+    let a = 1u64 << 54;
+    let b = a + 1; // adjacent u64s are indistinguishable as JS Numbers here
+    vm.event(&json!({"type":"subscribed","states":[event(b, 2),event(a, b),event(a, a)]}))?;
+    assert_eq!(vm.contributions().status["waiting"].text, "2");
+    for (selected, expected) in [
+        (None, (a, a)),
+        (Some((a, Some(a))), (a, b)),
+        (Some((a, Some(b))), (b, 2)),
+        (Some((b, Some(2))), (a, a)),
+    ] {
+        vm.selection(selected)?;
+        assert_eq!(
+            vm.invoke("next-waiting", &Value::Null)?.1,
+            Some((expected.0, Some(expected.1)))
+        );
+    }
+    vm.event(&json!({"type":"disconnected","reason":"lost connection"}))?;
+    assert_eq!(vm.invoke("next-waiting", &Value::Null)?.1, None);
+    assert_eq!(vm.contributions().status["waiting"].text, "—");
+    vm.event(&json!({"type":"subscribed","states":[]}))?;
+    assert_eq!(vm.contributions().status["waiting"].text, "0");
+    assert_eq!(vm.invoke("next-waiting", &Value::Null)?.1, None);
     Ok(())
 }

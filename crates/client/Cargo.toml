@@ -7,19 +7,28 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 astynomux-core = { path = "../core" }
+astynomux-relay-protocol = { path = "../relay-protocol", features = ["async-io"] }
+bytes = "1"
 getrandom = "0.4"
 hex = "0.4"
+keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }
+russh = { version = "0.66.1", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "key-ecdsa", "key-rsa"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+socket2 = { version = "0.6", features = ["all"] }
 subtle = "2"
-tokio = { workspace = true, features = ["io-util", "net", "process"] }
+tempfile = "3"
+tokio = { workspace = true, features = ["fs", "io-util", "net", "process"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+whoami = { version = "2", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+rcgen = { version = "0.14.11", default-features = false, features = ["aws_lc_rs", "zeroize"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
-
-[dev-dependencies]
-tempfile = "3"

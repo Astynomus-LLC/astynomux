@@ -10,7 +10,7 @@ async fn revoking_one_grant_unlinks_and_cancels_only_its_own_exchange() {
         let (grant, mut calls) = Grant::open(&client, session, &Handle::current()).unwrap();
         let (other, mut other_calls) = Grant::open(&client, session, &Handle::current()).unwrap();
         let key = grant.key().to_owned();
-        let daemon = &client.socket_path;
+        let daemon = client.local_socket().unwrap();
         let path = endpoint(daemon, session, &key).unwrap();
         let (result, ()) = tokio::join!(request(daemon, session, &key, Command::Read), async {
             let call = calls.recv().await.unwrap();
@@ -48,7 +48,8 @@ async fn address_knowledge_and_malformed_frames_do_not_dispatch_calls() {
     test_socket::bounded(async {
         let (_dir, _listener, client) = test_socket::endpoint();
         let (grant, mut calls) = Grant::open(&client, 1, &Handle::current()).unwrap();
-        let path = endpoint(&client.socket_path, 1, grant.key()).unwrap();
+        let daemon = client.local_socket().unwrap();
+        let path = endpoint(daemon, 1, grant.key()).unwrap();
         let bad_key: String = grant
             .key()
             .chars()
@@ -66,16 +67,13 @@ async fn address_knowledge_and_malformed_frames_do_not_dispatch_calls() {
         stream.write_u32(u32::MAX).await.unwrap();
         assert!(stream.read_u8().await.is_err());
 
-        let (result, ()) = tokio::join!(
-            request(&client.socket_path, 1, grant.key(), Command::Reload),
-            async {
-                let call = calls.recv().await.unwrap();
-                assert!(matches!(call.command, Command::Reload));
-                call.reply
-                    .send(Err(anyhow!("preview is not ready")))
-                    .unwrap();
-            }
-        );
+        let (result, ()) = tokio::join!(request(daemon, 1, grant.key(), Command::Reload), async {
+            let call = calls.recv().await.unwrap();
+            assert!(matches!(call.command, Command::Reload));
+            call.reply
+                .send(Err(anyhow!("preview is not ready")))
+                .unwrap();
+        });
         assert_eq!(result.unwrap_err().to_string(), "preview is not ready");
     })
     .await;

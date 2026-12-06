@@ -6,17 +6,11 @@ use tokio::{sync::watch, time};
 
 use crate::{
     DaemonClient,
-    connection::{RECONNECT_DELAY, peer_error, receive, recoverable},
+    connection::{WatchRetry, WatchView, peer_error, receive, recoverable},
     conversation::{ConversationControls, ConversationItem, ConversationUpdate},
 };
 
-#[derive(Debug)]
-pub enum ConversationView {
-    Connecting,
-    Ready(ConversationCut),
-    Unavailable(String),
-    Ended,
-}
+pub type ConversationView = WatchView<ConversationCut>;
 
 /// A complete, ordered view. Borrow only for synchronous reads; retain individual
 /// item Arcs if they are needed after releasing the watch lock.
@@ -120,11 +114,9 @@ impl fmt::Display for InvalidStream {
 }
 
 impl DaemonClient {
-    /// Subscribe to exactly one pane, never its session's current focus. Transport
-    /// loss, lag and invalid deltas discard the cut before retrying. Like terminal
-    /// attachments, three malformed streams terminate the watch; explicit daemon
-    /// rejection (other than lag) and `ended` never rebind. Dropping all receivers
-    /// cancels the socket, including during a partial read or reconnect backoff.
+    /// Subscribe to exactly one pane, never its session's current focus.
+    /// Recover from transport loss or lag at a fresh snapshot; only local
+    /// watches retry malformed streams. Dropping the receivers cancels backoff.
     pub async fn watch_conversation(
         &self,
         session: u64,
@@ -140,10 +132,10 @@ impl DaemonClient {
         });
         let follow = async {
             let mut generation = 0;
-            let mut invalid_streams = 0;
+            let mut retry = self.watch_retry();
             loop {
                 let error = match self
-                    .follow_conversation((session, pane), updates, &mut generation)
+                    .follow_conversation((session, pane), updates, &mut generation, &mut retry)
                     .await
                 {
                     Ok(()) => return Ok(()),
@@ -151,30 +143,15 @@ impl DaemonClient {
                         e.context(format!("watch conversation session {session} pane {pane}"))
                     }
                 };
-                let retry = if recoverable(&error) || peer_error(&error, "event_lagged") {
-                    true
-                } else if error.is::<InvalidStream>()
+                let transient = recoverable(&error) || peer_error(&error, "event_lagged");
+                let malformed = error.is::<InvalidStream>()
                     || error
                         .downcast_ref::<ProtocolError>()
-                        .is_some_and(|e| e.code == "invalid_message")
-                {
-                    invalid_streams += 1;
-                    invalid_streams < 3
-                } else {
-                    false
-                };
-                let reason = format!("{error:#}");
-                updates.send_if_modified(|view| {
-                    if matches!(view, ConversationView::Unavailable(old) if *old == reason) {
-                        return false;
-                    }
-                    *view = ConversationView::Unavailable(reason);
-                    true
-                });
-                if !retry {
+                        .is_some_and(|e| e.code == "invalid_message");
+                let Some(delay) = retry.failed(updates, &error, transient, malformed) else {
                     return Err(error);
-                }
-                time::sleep(RECONNECT_DELAY).await;
+                };
+                time::sleep(delay).await;
             }
         };
         tokio::select! {
@@ -189,6 +166,7 @@ impl DaemonClient {
         target: (u64, u64),
         updates: &watch::Sender<ConversationView>,
         generation: &mut u64,
+        retry: &mut WatchRetry,
     ) -> Result<()> {
         let (mut reader, reply) = self
             .open(Request::SubscribeConversation {
@@ -209,6 +187,7 @@ impl DaemonClient {
                     .context(InvalidStream)?;
                 *generation = cut.generation;
                 updates.send_replace(ConversationView::Ready(cut));
+                retry.attached();
             }
             Reply::Ended => {
                 updates.send_replace(ConversationView::Ended);

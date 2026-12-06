@@ -16,7 +16,9 @@ use native::NativeView;
 pub(super) use sharing::ShareRequested;
 use url::Url;
 
-use crate::chrome::{CAPTION, Chrome, Icon, LINE, MD, MICRO, PANE_RADIUS, SM, XS, button, icon};
+use crate::chrome::{
+    CAPTION, Chrome, Icon, LINE, MD, MICRO, SM, XS, button, glass, hairline, icon,
+};
 
 pub(super) struct SubmittedUrl(pub Option<Url>);
 
@@ -299,17 +301,13 @@ impl Render for BrowserPane {
                 .size_full(),
             );
         }
-        div()
+        glass(c)
             .size_full()
             .min_w_0()
             .min_h_0()
-            .rounded(PANE_RADIUS)
-            .border_1()
-            .border_color(rgb(c.edge))
             .overflow_hidden()
             .flex()
             .flex_col()
-            .bg(rgb(c.surface))
             .text_color(rgb(c.ink))
             .text_size(CAPTION)
             .line_height(LINE)
@@ -321,9 +319,8 @@ impl Render for BrowserPane {
                     .px(SM)
                     .py(XS)
                     .gap(XXS)
-                    .bg(rgb(c.strip))
                     .border_b_1()
-                    .border_color(rgb(c.edge))
+                    .border_color(hairline(c))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|pane, _, _, cx| {

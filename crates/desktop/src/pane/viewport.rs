@@ -27,10 +27,10 @@ pub(super) struct Viewport {
 impl Viewport {
     pub(super) fn top(&mut self, history: History) -> u64 {
         if self.stream != Some(history.stream) {
-            *self = Self {
-                stream: Some(history.stream),
-                ..Self::default()
-            };
+            // This viewport belongs to one pane. Reattach replaces its data,
+            // not the reader's position within the retained physical rows.
+            self.stream = Some(history.stream);
+            self.fraction = 0.;
         }
         let top = self
             .anchor
@@ -88,7 +88,7 @@ mod tests {
     }
 
     #[test]
-    fn precise_gestures_accumulate_and_new_stream_discards_old_anchor_and_remainder() {
+    fn reattach_preserves_the_reading_anchor_but_not_a_partial_wheel_gesture() {
         let h = History {
             stream: 3,
             first: 50,
@@ -98,8 +98,13 @@ mod tests {
         assert!(!v.scroll(0.625, h));
         assert!(v.scroll(0.875, h));
         assert_eq!(v.top(h), 59);
-        let h = History { stream: 4, ..h };
-        assert_eq!(v.top(h), 60);
+        let h = History {
+            stream: 4,
+            live: 68,
+            ..h
+        };
+        assert_eq!(v.top(h), 59);
         assert!(!v.scroll(0.625, h));
+        assert_eq!(v.top(History { first: 64, ..h }), 64);
     }
 }

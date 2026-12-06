@@ -57,6 +57,7 @@ impl Mounted {
         appearance: &Appearance,
         client: &DaemonClient,
         io: &Handle,
+        access: super::GridAccess,
         cx: &mut Context<super::SessionGrid>,
     ) -> Self {
         match kind {
@@ -66,12 +67,21 @@ impl Mounted {
                     tile,
                     client.clone(),
                     io.clone(),
+                    access,
                     appearance.clone(),
                     cx,
                 )
             })),
             Surface::Conversation(launch) => Self::Conversation(cx.new(|cx| {
-                ConversationPane::new(session, tile.id, launch, client.clone(), io.clone(), cx)
+                ConversationPane::new(
+                    session,
+                    tile.id,
+                    launch,
+                    client.clone(),
+                    io.clone(),
+                    access,
+                    cx,
+                )
             })),
             Surface::Disabled(_) | Surface::Stopped => Self::NoPty {
                 surface: kind,
@@ -102,8 +112,7 @@ impl Mounted {
             Self::Conversation(view) => div()
                 .relative()
                 .size_full()
-                // Transcript text and artwork are pane content, not frame roles.
-                .bg(rgb(Chrome::DARK.canvas))
+                .bg(rgb(c.canvas))
                 .when_some(appearance.background.as_ref(), |d, path| {
                     d.child(
                         img(path.clone())

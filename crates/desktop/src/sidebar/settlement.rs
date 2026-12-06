@@ -3,7 +3,7 @@ use astynomux_client::{SessionInfo, SessionView, Settlement, SettlementUndo};
 use gpui::{Corner, Pixels, Point, Render, SharedString, anchored, deferred, uniform_list};
 
 use super::*;
-use crate::chrome::{action, button};
+use crate::chrome::{action, button, glass};
 
 #[derive(Default)]
 pub(super) struct SettlementControls {
@@ -40,14 +40,10 @@ pub(super) struct SessionDrag {
 
 impl Render for SessionDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
+        glass(self.chrome)
             .max_w(crate::chrome::TAB_LABEL_MAX)
             .px(SM)
             .py(XS)
-            .rounded(RADIUS)
-            .border_1()
-            .border_color(rgb(self.chrome.edge))
-            .bg(rgb(self.chrome.selected))
             .text_size(CAPTION)
             .text_color(rgb(self.chrome.ink))
             .truncate()
@@ -55,18 +51,32 @@ impl Render for SessionDrag {
     }
 }
 
-pub(super) fn drop_header(settle: bool, c: Chrome, cx: &Context<SessionWindow>) -> Stateful<Div> {
+pub(super) fn drop_header(
+    settle: bool,
+    count: usize,
+    c: Chrome,
+    cx: &Context<SessionWindow>,
+) -> Stateful<Div> {
     let (id, name) = if settle {
-        ("sidebar-settled", "Settled")
+        ("sidebar-settled", "History")
     } else {
-        ("sidebar-active", "Active")
+        ("sidebar-active", "Active sessions")
     };
-    section(name, c)
+    section(name, count, c)
         .id(id)
-        .when(!settle, |header| header.child(icon(Icon::Clock, c.muted)))
+        .tooltip(move |_, cx| {
+            hint(
+                if settle {
+                    "Settled sessions · Drop here to settle"
+                } else {
+                    "Active sessions · Drop here to reactivate"
+                },
+                cx,
+            )
+        })
         .drag_over::<SessionDrag>(move |s, drag, _, _| {
             if drag.settled != settle {
-                s.bg(rgb(c.selected))
+                s.bg(tint(c.selected, 0.85))
             } else {
                 s
             }
@@ -210,16 +220,12 @@ impl SessionWindow {
                     cx.notify();
                 }))
         };
-        let menu = div()
+        let menu = glass(c)
             .id("session-actions")
             .occlude()
             .flex()
             .flex_col()
             .p(XS)
-            .bg(rgb(c.strip))
-            .border_1()
-            .border_color(rgb(c.edge))
-            .rounded(RADIUS)
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 if this.sidebar.settlement.close_menu() {
                     cx.notify();
@@ -382,8 +388,9 @@ impl SessionWindow {
                 .flex_none()
                 .max_h(ROW * 2.)
                 .overflow_y_scroll()
-                .border_t_1()
-                .border_color(rgb(c.edge))
+                .mx(XS)
+                .rounded(SM)
+                .bg(tint(c.surface, 0.64))
                 .children(notices.into_iter().map(|(s, undo)| {
                     let id = s.id;
                     let pending = requested.get(&id) == Some(&undo.token);

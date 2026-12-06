@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use astynomux_plugins::{Action, Permission, PluginInfo};
+use astynomux_plugins::{Action, Permission, PluginInfo, Shortcut};
 use gpui::{
     Context, Div, ElementId, Focusable, FontWeight, PromptLevel, SharedString, Stateful, Window,
     div, prelude::*, rgb,
@@ -35,7 +35,7 @@ pub(super) fn control(
         .on_click(cx.listener(move |this, _, w, cx| click(this, w, cx)))
 }
 
-fn settings_control(
+pub(super) fn settings_control(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     c: Chrome,
@@ -66,6 +66,37 @@ enum Entry {
 }
 
 impl SessionWindow {
+    pub(crate) fn validation_notices(&self, c: Chrome, cx: &mut Context<Self>) -> Stateful<Div> {
+        let mut list = div()
+            .id("validation-notices")
+            .overflow_y_scroll()
+            .px(MD)
+            .py(XS)
+            .text_size(CAPTION);
+        for (i, notice) in self.plugins.snapshot.validation.iter().enumerate() {
+            let mut row = div().flex().items_start().gap(SM).child(
+                div()
+                    .debug_selector(|| format!("validation-message:{i}"))
+                    .min_w_0()
+                    .flex_1()
+                    .text_color(rgb(c.error))
+                    .child(notice.message.clone()),
+            );
+            if notice.can_revert {
+                let path = notice.path.clone();
+                row = row.child(
+                    control(("revert-file", i), "Revert", c, cx, move |this, _, cx| {
+                        this.submit_plugin(Action::Revert(path.clone()), cx);
+                    })
+                    .debug_selector(|| format!("revert-file:{i}"))
+                    .flex_none(),
+                );
+            }
+            list = list.child(row);
+        }
+        list
+    }
+
     pub(crate) fn start_plugin_settings(&mut self, cx: &mut Context<Self>) {
         let path = cx.new(|cx| TextField::new(FieldKind::PluginPath, Default::default(), cx));
         cx.subscribe(&path, |this, emitter, _: &Submit, cx| {
@@ -80,9 +111,11 @@ impl SessionWindow {
         })
         .detach();
         self.plugins.manager = Some(Manager {
+            gallery: Default::default(),
             path,
             selected: None,
             command: None,
+            shortcut: None,
             clone_file: None,
         });
     }
@@ -107,7 +140,7 @@ impl SessionWindow {
     pub(crate) fn plugin_page(&self, cx: &mut Context<Self>) -> Div {
         let manager = self.plugins.manager.as_ref().expect("Settings is open");
         // Do not let a guest theme obscure the user's grant or revoke controls.
-        let c = Chrome::DARK;
+        let c = crate::chrome::TrustedChrome::current(cx);
         let mut page = div()
             .min_w_0()
             .flex()
@@ -152,6 +185,8 @@ impl SessionWindow {
                             },
                         )),
                 );
+        } else if let Some(target) = &manager.shortcut {
+            body = body.child(self.shortcut_editor(target, c, cx));
         } else if let Some((source, field)) = &manager.clone_file {
             let (dir, slug, ext) = match source {
                 CloneSource::Layout(slug) => ("layouts", slug, "json"),
@@ -170,12 +205,13 @@ impl SessionWindow {
                         cx.notify();
                     })));
         } else {
-            body = body.child(heading("Install a local plugin", c))
-                .child(div().text_color(rgb(c.muted)).mb(SM).child("Enter the path to a package folder or standalone .js file. Installation does not enable it."))
+            body = body.child(heading("Install from file", c))
+                .child(div().text_color(rgb(c.muted)).mb(SM).child("Choose a layout (.json), mod (mods/<name>.js), plugin script or package folder. Layouts apply immediately; scripts install disabled."))
                 .child(manager.path.clone())
                 .child(row().mt(SM).mb(MD)
                     .child(settings_control("install-package", "Install", c, cx, |this, _, cx| this.install_plugin(cx)))
-                    .child(settings_control("discover-packages", "Discover", c, cx, |this, _, cx| { this.submit_plugin(Action::Discover, cx); })));
+                    .child(settings_control("discover-packages", "Discover", c, cx, |this, _, cx| { this.submit_plugin(Action::Discover, cx); })))
+                .child(self.gallery_browser(c, cx));
             if self.plugins.snapshot.plugins.is_empty() {
                 body = body.child(
                     div()
@@ -238,10 +274,15 @@ impl SessionWindow {
         }
         // Show host diagnostics before package-authored content, including offline.
         let snapshot = &self.plugins.snapshot;
+        if !snapshot.validation.is_empty() {
+            page = page.child(self.validation_notices(c, cx).max_h(gpui::px(120.)));
+        }
+        let mut config_issues = self.plugins.configuration_issues().peekable();
+        let mut package_issues = self.plugins.package_issues().peekable();
         if self.plugins.diagnostic.is_some()
             || snapshot.feedback.is_some()
-            || snapshot.plugins.values().any(|p| p.error.is_some())
-            || !snapshot.problems.is_empty()
+            || config_issues.peek().is_some()
+            || package_issues.peek().is_some()
         {
             let mut notices = div()
                 .id("plugin-diagnostics")
@@ -253,19 +294,18 @@ impl SessionWindow {
             for issue in self
                 .plugins
                 .diagnostic
-                .iter()
-                .chain(snapshot.problems.iter())
+                .as_deref()
+                .into_iter()
+                .chain(config_issues)
             {
-                notices = notices.child(div().text_color(rgb(c.error)).child(issue.clone()));
+                notices = notices.child(div().text_color(rgb(c.error)).child(issue.to_owned()));
             }
-            for (owner, p) in &snapshot.plugins {
-                if let Some(issue) = &p.error {
-                    notices = notices.child(
-                        div()
-                            .text_color(rgb(c.error))
-                            .child(format!("{owner}: {issue}")),
-                    );
-                }
+            for (owner, issue) in package_issues {
+                notices = notices.child(
+                    div()
+                        .text_color(rgb(c.error))
+                        .child(format!("{owner}: {issue}")),
+                );
             }
             if let Some(feedback) = &snapshot.feedback {
                 notices = notices.child(div().child(feedback.clone()));
@@ -385,6 +425,95 @@ impl SessionWindow {
         }
     }
 
+    fn shortcut_editor(&self, target: &Target, c: Chrome, cx: &mut Context<Self>) -> Div {
+        let mut page = div()
+            .flex()
+            .flex_col()
+            .gap(SM)
+            .child(heading(
+                format!("Shortcut · {}.{}", target.plugin, target.local),
+                c,
+            ))
+            .child(settings_control(
+                "back-from-shortcuts",
+                "Back",
+                c,
+                cx,
+                |this, w, cx| {
+                    this.plugins.manager.as_mut().unwrap().shortcut = None;
+                    this.focus_settings(w);
+                    cx.notify();
+                },
+            ));
+        let Some(p) = self
+            .plugins
+            .snapshot
+            .plugins
+            .get(&target.plugin)
+            .filter(|p| p.generation == target.generation)
+        else {
+            return page.child("Plugin changed. Go back to select the current command.");
+        };
+        if p.loaded {
+            let keys: Vec<_> =
+                p.ui.keys
+                    .iter()
+                    .filter(|(_, command)| *command == &target.local)
+                    .map(|(chord, _)| chord.as_str())
+                    .collect();
+            page = page.child(if keys.is_empty() {
+                "Current: unbound".into()
+            } else {
+                format!("Current: {}", keys.join(", "))
+            });
+        } else {
+            page = page
+                .child("The plugin is not running. Choose a shortcut, then go back and Reload.");
+        }
+        page = page.child("Choose one Ctrl-Alt shortcut to replace this command’s defaults. W is reserved for Close pane.");
+        let mut choices = row();
+        let mut choice = |i: usize, label: String, shortcut: Shortcut, r: Div| {
+            let target = target.clone();
+            r.child(settings_control(
+                ("choose-shortcut", i),
+                label,
+                c,
+                cx,
+                move |this, _, cx| {
+                    this.submit_plugin(
+                        Action::SetShortcut {
+                            id: target.plugin.clone(),
+                            generation: target.generation,
+                            command: target.local.clone(),
+                            shortcut: shortcut.clone(),
+                        },
+                        cx,
+                    );
+                },
+            ))
+        };
+        for (i, key) in (b'a'..=b'z')
+            .chain(b'0'..=b'9')
+            .filter(|&c| c != b'w')
+            .enumerate()
+        {
+            let chord = format!("ctrl-alt-{}", char::from(key));
+            choices = choice(
+                i,
+                char::from(key).to_ascii_uppercase().to_string(),
+                Shortcut::Bind(chord),
+                choices,
+            );
+        }
+        let actions = choice(36, "Unbind".into(), Shortcut::Unbound, row());
+        page.child(choices).child(choice(
+            37,
+            "Use plugin defaults".into(),
+            Shortcut::Default,
+            actions,
+        ))
+    }
+
     fn package_controls(&self, id: &str, p: &PluginInfo, c: Chrome, cx: &mut Context<Self>) -> Div {
         let key = id.to_owned();
         let enabled = p.enabled;
@@ -456,6 +585,25 @@ impl SessionWindow {
                 ));
             }
             out = out.child(permissions);
+        }
+        for (i, command) in
+            p.ui.commands
+                .keys()
+                .chain(p.blocked_shortcuts.iter())
+                .enumerate()
+        {
+            let target = Target::new(id, p.generation, command);
+            out = out.child(settings_control(
+                ("edit-shortcut", i),
+                format!("Shortcuts: {command}"),
+                c,
+                cx,
+                move |this, w, cx| {
+                    this.plugins.manager.as_mut().unwrap().shortcut = Some(target.clone());
+                    this.focus_settings(w);
+                    cx.notify();
+                },
+            ));
         }
         if !p.loaded {
             return out;

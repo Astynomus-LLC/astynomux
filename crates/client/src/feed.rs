@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use astynomux_core::{
     agent::AgentEvent,
-    protocol::{Reply, Request, SessionInfo},
+    protocol::{Reply, Request, SessionInfo, Version},
     transport::Stream,
 };
 use tokio::{
@@ -17,8 +17,12 @@ use tokio::{
 };
 
 use crate::{
-    DaemonClient,
-    connection::{RECONNECT_DELAY, Reader, exchange, peer_error, receive, recoverable},
+    DaemonClient, RecoveryStatus,
+    connection::{
+        Reader, WatchRetry, WatchView, exchange, peer_error, peer_version, receive, recoverable,
+        rejected_version,
+    },
+    relay::CircuitSetup,
 };
 
 const RELIST_INTERVAL: Duration = Duration::from_secs(1);
@@ -35,6 +39,7 @@ struct InspectCut {
 /// Dropping this value closes only the subscription.
 pub struct Subscription {
     pub states: Vec<Arc<AgentEvent>>,
+    daemon_version: Version,
     reader: Option<Reader>,
 }
 
@@ -73,6 +78,9 @@ pub struct DesktopPolicy {
 
 #[derive(Clone, Debug)]
 pub struct SessionSnapshot {
+    /// Advertised by the daemon that supplied this subscription cut. Individual
+    /// terminal and tree records can carry older envelope versions by design.
+    pub daemon_version: Version,
     pub desktop_policy: Option<DesktopPolicy>,
     /// Exactly the last `list` reply, in daemon order. Process liveness is not agent activity.
     pub sessions: Arc<[SessionInfo]>,
@@ -84,17 +92,22 @@ pub struct SessionSnapshot {
     pub pane_launches: Arc<BTreeMap<(u64, u64), PaneLaunch>>,
 }
 
-#[derive(Clone, Debug)]
-pub enum SessionView {
-    Connecting,
-    Ready(Arc<SessionSnapshot>),
-    Unavailable(String),
+pub type SessionView = WatchView<Arc<SessionSnapshot>>;
+
+#[derive(Debug)]
+struct UnconfirmedPolicy;
+
+impl std::fmt::Display for UnconfirmedPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("desktop preference not confirmed")
+    }
 }
 
 impl DaemonClient {
     /// Each control transaction uses its own connection, never the subscription socket.
     pub async fn list(&self) -> Result<Vec<SessionInfo>> {
-        list_connected(self.connect().await?).await
+        let (_, reply) = self.open(Request::List).await.context("list sessions")?;
+        sessions_reply(reply)
     }
 
     /// Refresh live membership and confirmed models without opening a transcript
@@ -138,10 +151,23 @@ impl DaemonClient {
         let (reader, reply) = self
             .open(Request::Subscribe)
             .await
-            .context("subscribe (requires the v1.2 agent stream)")?;
+            .map_err(|error| {
+                if let Some(v) = rejected_version(&error)
+                    && v.minor < 2
+                    && peer_error(&error, "invalid_message")
+                {
+                    error.context(format!(
+                        "Daemon protocol {}.{} rejected the agent stream (requires 1.2). Save running work, update astynomux-core on the daemon host, then reconnect",
+                        v.major, v.minor
+                    ))
+                } else {
+                    error.context("subscribe (requires the v1.2 agent stream)")
+                }
+            })?;
         match reply {
             Reply::Subscribed { states } => Ok(Subscription {
                 states,
+                daemon_version: peer_version(&reader),
                 reader: Some(reader),
             }),
             _ => bail!("expected an atomic subscribed snapshot from the daemon"),
@@ -149,9 +175,8 @@ impl DaemonClient {
     }
 
     /// Publish the latest complete view; slow receivers skip paints, not protocol changes.
-    /// Lost connections and lag replace old data with a diagnostic until a fresh cut.
-    /// Incompatible or rejected requests stay unavailable and return an error. Dropping
-    /// the last receiver cancels the watch. This never launches or restarts a daemon.
+    /// A resumable remote watch retains its last cut as read-only while it
+    /// reopens. Dropping the last receiver cancels the watch and backoff.
     pub async fn watch(&self, updates: &watch::Sender<SessionView>) -> Result<()> {
         self.watch_sessions(updates, None).await
     }
@@ -179,9 +204,10 @@ impl DaemonClient {
             true
         });
         let follow = async {
+            let mut retry = self.watch_retry();
             loop {
                 match self
-                    .follow_connection(updates, RELIST_INTERVAL, policy.as_mut())
+                    .follow_connection(updates, RELIST_INTERVAL, policy.as_mut(), &mut retry)
                     .await
                 {
                     Ok(()) => {
@@ -190,20 +216,14 @@ impl DaemonClient {
                         continue;
                     }
                     Err(error) => {
-                        let reason = format!("{error:#}");
-                        updates.send_if_modified(|view| {
-                            if matches!(view, SessionView::Unavailable(old) if *old == reason) {
-                                return false;
-                            }
-                            *view = SessionView::Unavailable(reason);
-                            true
-                        });
-                        if !Subscription::can_resubscribe(&error) {
+                        let transient = Subscription::can_resubscribe(&error)
+                            && (self.is_local() || !error.is::<UnconfirmedPolicy>());
+                        let Some(delay) = retry.failed(updates, &error, transient, false) else {
                             return Err(error);
-                        }
+                        };
+                        time::sleep(delay).await;
                     }
                 }
-                time::sleep(RECONNECT_DELAY).await;
             }
         };
         tokio::select! {
@@ -218,6 +238,7 @@ impl DaemonClient {
         updates: &watch::Sender<SessionView>,
         quiet_relist: Duration,
         mut policy: Option<&mut watch::Receiver<bool>>,
+        retry: &mut WatchRetry,
     ) -> Result<()> {
         // Get names after the agent cut. New classifications during list are
         // already queued on this subscription.
@@ -229,17 +250,33 @@ impl DaemonClient {
             .collect();
         let desktop_policy = if let Some(preference) = policy.as_mut() {
             let enabled = *preference.borrow_and_update();
-            Some(self.set_native_ui(enabled).await?)
+            // This watch reopens read-only operations, not mutations. Carry
+            // the confirmed preference across a resumable transport outage.
+            let confirmed = match &*updates.borrow() {
+                SessionView::Offline {
+                    last: Some(cut), ..
+                } => cut.desktop_policy.filter(|p| p.enabled == enabled),
+                _ => None,
+            };
+            Some(match confirmed {
+                Some(policy) => policy,
+                None => self
+                    .set_native_ui(enabled)
+                    .await
+                    .context(UnconfirmedPolicy)?,
+            })
         } else {
             None
         };
         updates.send_replace(SessionView::Ready(Arc::new(SessionSnapshot {
+            daemon_version: subscription.daemon_version,
             desktop_policy,
             sessions: sessions.into(),
             agents: Arc::new(agents),
             pane_labels: Arc::default(),
             pane_launches: Arc::default(),
         })));
+        retry.attached();
 
         // Keep each wire reader alive across work on the other sockets. A slow
         // launch-metadata lookup must never hold up an event paint or a relist.
@@ -255,7 +292,7 @@ impl DaemonClient {
                         cut.retired.insert(*pane);
                     }
                 }
-                modify_ready(updates, |snapshot| {
+                modify_live_cut(updates, |snapshot| {
                     if let AgentChange::Transition(event) = &change {
                         let key = (event.session, event.pane);
                         if !snapshot.agents.contains_key(&key)
@@ -275,15 +312,42 @@ impl DaemonClient {
             }
         };
         let topology = async {
+            let mut delay = quiet_relist;
             loop {
                 tokio::select! {
                     _ = unlisted.notified() => {}
-                    _ = time::sleep(quiet_relist) => {}
+                    _ = time::sleep(delay) => {}
                 }
-                let sessions = self.list().await?;
-                modify_ready(updates, |snapshot| {
-                    if *snapshot.sessions == sessions[..] {
+                let sessions = match self.list().await {
+                    Ok(sessions) => sessions,
+                    Err(error) if error.is::<CircuitSetup>() => {
+                        // This list used a *new* circuit. Keep reading the live
+                        // subscription during the operator's key handoff.
+                        admission_pending(updates, &error);
+                        delay = (delay * 2).min(Duration::from_secs(5));
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                delay = quiet_relist;
+                updates.send_if_modified(|view| {
+                    let resumed = if let SessionView::Offline {
+                        last: Some(cut),
+                        status: RecoveryStatus::AwaitingAdmission,
+                        ..
+                    } = view
+                    {
+                        *view = SessionView::Ready(cut.clone());
+                        discovered.notify_one();
+                        true
+                    } else {
+                        false
+                    };
+                    let SessionView::Ready(snapshot) = view else {
                         return false;
+                    };
+                    if *snapshot.sessions == sessions[..] {
+                        return resumed;
                     }
                     let listed: BTreeSet<_> = sessions.iter().map(|s| s.id).collect();
                     let snapshot = Arc::make_mut(snapshot);
@@ -315,11 +379,12 @@ impl DaemonClient {
         inspect_cut: &Mutex<InspectCut>,
     ) -> Result<()> {
         let mut attempted = BTreeSet::new();
-        loop {
-            let missing = match &*updates.borrow() {
-                SessionView::Ready(snapshot) => snapshot.missing_labels(),
-                _ => unreachable!("all three readers share the lifetime of one ready view"),
-            };
+        'labels: loop {
+            let missing = updates
+                .borrow()
+                .snapshot()
+                .expect("live session cut")
+                .missing_labels();
             // One lookup per affected session, not per event or roster tick. An
             // observed pane can already be closed when inspection reaches it.
             let mut last = None;
@@ -333,6 +398,11 @@ impl DaemonClient {
                 let details = match reply {
                     Ok(details) => details,
                     Err(error) if peer_error(&error, "not_found") => continue,
+                    Err(error) if error.is::<CircuitSetup>() => {
+                        admission_pending(updates, &error);
+                        discovered.notified().await;
+                        continue 'labels;
+                    }
                     Err(error) => return Err(error),
                 };
                 let mut labels = BTreeMap::new();
@@ -358,7 +428,7 @@ impl DaemonClient {
                         );
                     }
                 }
-                modify_ready(updates, |cut| {
+                modify_live_cut(updates, |cut| {
                     // Never resurrect a removed session or use inspect's older agent state.
                     if !cut.sessions.iter().any(|s| s.id == id) {
                         return false;
@@ -431,12 +501,35 @@ fn replace_session<V: Eq + Clone>(
     true
 }
 
-fn modify_ready(
+fn admission_pending(updates: &watch::Sender<SessionView>, error: &anyhow::Error) {
+    let reason = format!("{error:#}");
+    updates.send_if_modified(|view| {
+        match view {
+            SessionView::Ready(cut) => {
+                *view = SessionView::Offline {
+                    last: Some(cut.clone()),
+                    status: RecoveryStatus::AwaitingAdmission,
+                    reason,
+                }
+            }
+            SessionView::Offline { reason: old, .. } if *old != reason => *old = reason,
+            _ => return false,
+        }
+        true
+    });
+}
+
+fn modify_live_cut(
     updates: &watch::Sender<SessionView>,
     modify: impl FnOnce(&mut Arc<SessionSnapshot>) -> bool,
 ) {
     updates.send_if_modified(|view| match view {
-        SessionView::Ready(snapshot) => modify(snapshot),
+        SessionView::Ready(snapshot)
+        | SessionView::Offline {
+            status: RecoveryStatus::AwaitingAdmission,
+            last: Some(snapshot),
+            ..
+        } => modify(snapshot),
         _ => false,
     });
 }
@@ -493,9 +586,13 @@ impl Subscription {
 
 /// Also used to probe readiness on a socket the launcher has already connected.
 pub(crate) async fn list_connected(stream: Stream) -> Result<Vec<SessionInfo>> {
-    let (_, reply) = exchange(stream, Request::List)
+    let (_, reply) = exchange(crate::connection::Stream::Local(stream), Request::List)
         .await
         .context("list sessions")?;
+    sessions_reply(reply)
+}
+
+fn sessions_reply(reply: Reply) -> Result<Vec<SessionInfo>> {
     match reply {
         Reply::Sessions { sessions } => Ok(sessions),
         _ => bail!("expected sessions from the daemon"),

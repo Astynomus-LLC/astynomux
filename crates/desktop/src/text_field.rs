@@ -12,7 +12,13 @@ use crate::chrome::{CAPTION, Chrome, HAIR, LINE, MONO, RADIUS, SM, XL, XXS};
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum FieldKind {
     Address,
+    HostName,
+    HostAddress,
+    IdentityPath,
+    RelayAddress,
+    PeerPin,
     PluginPath,
+    CommandSearch,
     PluginArgs,
     FileSlug,
     InactivityDays,
@@ -358,7 +364,13 @@ impl TextField {
         let text = if empty {
             match self.draft.kind {
                 FieldKind::Address => "Enter preview URL…",
+                FieldKind::HostName => "e.g. Build server",
+                FieldKind::HostAddress => "user@host:port",
+                FieldKind::IdentityPath => "ssh-agent (default)",
+                FieldKind::RelayAddress => "relay.example:8422",
+                FieldKind::PeerPin => "Absolute path to the host’s DER public key",
                 FieldKind::PluginPath => "Local package folder or .js file…",
+                FieldKind::CommandSearch => "Search commands by name or ID…",
                 FieldKind::PluginArgs => "null",
                 FieldKind::FileSlug => "New filename without extension…",
                 FieldKind::InactivityDays => "Days",
@@ -544,7 +556,7 @@ impl Render for TextField {
             FieldKind::PluginPath
             | FieldKind::PluginArgs
             | FieldKind::FileSlug
-            | FieldKind::Message => Chrome::DARK,
+            | FieldKind::Message => crate::chrome::TrustedChrome::current(cx),
             _ => Chrome::current(cx),
         };
         let field = cx.entity();
@@ -556,7 +568,13 @@ impl Render for TextField {
                 div()
                     .id(match self.draft.kind {
                         FieldKind::Address => "preview-address",
+                        FieldKind::HostName => "ssh-host-name",
+                        FieldKind::HostAddress => "ssh-host-address",
+                        FieldKind::IdentityPath => "ssh-host-identity",
+                        FieldKind::RelayAddress => "relay-address",
+                        FieldKind::PeerPin => "relay-peer-pin",
                         FieldKind::PluginPath => "plugin-package-path",
+                        FieldKind::CommandSearch => "command-palette-search",
                         FieldKind::PluginArgs => "plugin-command-args",
                         FieldKind::FileSlug => "clone-file-name",
                         FieldKind::InactivityDays => "settings-inactivity-days",

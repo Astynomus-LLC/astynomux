@@ -1,11 +1,11 @@
-//! Desktop design tokens, in logical pixels. Terminal applications retain control
-//! of explicit RGB and xterm colors; only the terminal's own defaults live here.
+//! Desktop metrics and the GPUI adapter for the shared client palette.
 mod icons;
 
 use astynomux_client::AgentState;
+use astynomux_client::theme::FramePalette;
 use gpui::{
-    AnyView, App, Context, Div, Pixels, Render, SharedString, Stateful, Window, div, prelude::*,
-    px, rgb,
+    AnyView, App, Background, BoxShadow, Context, Div, Hsla, Pixels, Render, SharedString,
+    Stateful, Window, div, linear_color_stop, linear_gradient, point, prelude::*, px, rgb,
 };
 pub(crate) use icons::{Icon, IconAssets, icon};
 
@@ -22,6 +22,8 @@ pub(super) const CAPTION: Pixels = px(12.);
 pub(super) const BODY: Pixels = px(13.);
 pub(super) const MONO: Pixels = px(14.);
 pub(super) const LINE: Pixels = px(18.);
+pub(super) const TITLE: Pixels = px(22.);
+pub(super) const DISPLAY: Pixels = px(48.);
 pub(super) const FAMILY: &str = if cfg!(target_os = "macos") {
     "Menlo"
 } else if cfg!(target_os = "windows") {
@@ -34,9 +36,10 @@ pub(super) const ROW: Pixels = px(30.);
 pub(super) const HEADER: Pixels = ROW;
 pub(super) const TABS: Pixels = px(42.);
 pub(super) const FOOTER: Pixels = px(28.);
+pub(super) const RAIL: Pixels = px(44.);
 pub(super) const SIDEBAR: Pixels = px(172.);
-pub(super) const RADIUS: Pixels = px(5.);
-pub(super) const PANE_RADIUS: Pixels = px(9.);
+pub(super) const RADIUS: Pixels = px(7.);
+pub(super) const PANE_RADIUS: Pixels = px(13.);
 pub(super) const DOT: Pixels = px(6.);
 pub(super) const ICON: Pixels = px(14.);
 pub(super) const TRAFFIC_LIGHT_GUTTER: Pixels = px(74.);
@@ -49,112 +52,110 @@ pub(super) const USER_MESSAGE_WIDTH: f32 = 0.86;
 pub(super) const ART_OPACITY: f32 = 0.18;
 pub(super) const MODAL_SCRIM_OPACITY: f32 = 0.76;
 
-// Keep the editor, preferences, and plugin role lookup on the same vocabulary.
-macro_rules! frame_roles {
-    ($($variant:ident => $field:ident),+ $(,)?) => {
-        #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Deserialize, serde::Serialize)]
-        #[serde(rename_all = "lowercase")]
-        pub(super) enum FrameRole { $($variant),+ }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Chrome(pub(super) FramePalette);
 
-        impl FrameRole {
-            pub const ALL: &[Self] = &[$(Self::$variant),+];
+impl std::ops::Deref for Chrome {
+    type Target = FramePalette;
 
-            pub fn name(self) -> &'static str {
-                match self { $(Self::$variant => stringify!($field)),+ }
-            }
-
-            pub fn named(name: &str) -> Option<Self> {
-                match name { $(stringify!($field) => Some(Self::$variant)),+, _ => None }
-            }
-
-            pub fn color(self, frame: &mut Chrome) -> &mut u32 {
-                match self { $(Self::$variant => &mut frame.$field),+ }
-            }
-        }
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
-}
-
-frame_roles! {
-    Canvas => canvas, Strip => strip, Surface => surface, Selected => selected,
-    Edge => edge, Ink => ink, Muted => muted, Focus => focus, Faint => faint,
-    Accent => accent, Teal => teal, Working => working, Attention => attention,
-    Done => done, Blocked => blocked, Error => error,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Chrome {
-    pub canvas: u32,
-    pub strip: u32,
-    pub surface: u32,
-    pub selected: u32,
-    pub edge: u32,
-    pub ink: u32,
-    pub muted: u32,
-    pub focus: u32,
-    pub faint: u32,
-    pub accent: u32,
-    pub teal: u32,
-    working: u32,
-    pub attention: u32,
-    pub done: u32,
-    blocked: u32,
-    pub error: u32,
 }
 
 impl gpui::Global for Chrome {}
 
 impl Chrome {
+    pub(super) const DARK: Self = Self(FramePalette::DARK);
+    pub(super) const LIGHT: Self = Self(FramePalette::LIGHT);
+
     pub(crate) fn current(cx: &App) -> Self {
-        cx.try_global::<Self>().copied().unwrap_or(Self::DARK)
+        cx.try_global::<Self>().copied().unwrap_or(Self::LIGHT)
     }
+}
 
-    pub(super) const DARK: Self = Self {
-        strip: 0x0e1311,
-        canvas: 0x121815,
-        surface: 0x151d19,
-        selected: 0x262c29,
-        edge: 0x2a302d,
-        ink: 0xdce4df,
-        muted: 0x9ca59f,
-        faint: 0x737d77,
-        focus: 0x99b9cd,
-        accent: 0xc28aef,
-        teal: 0x269e90,
-        working: 0x82b6c8,
-        attention: 0xdcbe73,
-        done: 0x83c6a1,
-        blocked: 0xc28aef,
-        error: 0xee9298,
-    };
+pub(crate) fn tint(role: u32, opacity: f32) -> Hsla {
+    Hsla::from(rgb(role)).opacity(opacity)
+}
 
-    pub(super) const LIGHT: Self = Self {
-        strip: 0xe5ebe7,
-        canvas: 0xf0f4f1,
-        surface: 0xffffff,
-        selected: 0xd1e1d7,
-        edge: 0xb9c6bd,
-        ink: 0x1d2922,
-        muted: 0x4e5e53,
-        faint: 0x627067,
-        focus: 0x32617c,
-        accent: 0x70449b,
-        teal: 0x086c60,
-        working: 0x306575,
-        attention: 0x835a08,
-        done: 0x326643,
-        blocked: 0x70449b,
-        error: 0xa13240,
-    };
+pub(crate) fn hairline(c: Chrome) -> Hsla {
+    tint(c.edge, 0.42)
+}
 
-    pub(super) fn activity(self, state: Option<AgentState>) -> (&'static str, u32) {
-        match state {
-            Some(AgentState::Working) => ("working", self.working),
-            Some(AgentState::WaitingForInput) => ("waiting for input", self.attention),
-            Some(AgentState::Done) => ("done", self.done),
-            Some(AgentState::Blocked) => ("blocked", self.blocked),
-            Some(AgentState::Error) => ("error", self.error),
-            None => ("idle", self.muted),
-        }
+/// A continuous light field across the window; transparent children share it
+/// rather than restarting the gradient at every layout boundary.
+pub(crate) fn backplate(c: Chrome) -> Background {
+    let mist = Hsla::from(rgb(c.strip)).blend(tint(c.teal, 0.055));
+    let sky = Hsla::from(rgb(c.canvas)).blend(tint(c.accent, 0.055));
+    linear_gradient(
+        125.,
+        linear_color_stop(mist, 0.),
+        linear_color_stop(sky, 1.),
+    )
+}
+
+/// Two broad reflections *behind* the controls give clear surfaces something
+/// to transmit. These are static analytic GPUI shadows, not captured pixels.
+pub(crate) fn reflected_light(c: Chrome) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let width = bounds.size.width;
+            let height = bounds.size.height;
+            let radius = width.min(height) * 0.22;
+            for (x, y, role, opacity) in [(0.87, 0.12, c.working, 0.16), (0.39, 0.94, c.teal, 0.12)]
+            {
+                let center = bounds.origin + point(width * x, height * y);
+                window.paint_shadows(
+                    gpui::Bounds::new(
+                        center - point(radius, radius),
+                        gpui::size(radius * 2., radius * 2.),
+                    ),
+                    radius.into(),
+                    &[BoxShadow {
+                        color: tint(role, opacity),
+                        offset: point(px(0.), px(0.)),
+                        blur_radius: radius * 0.75,
+                        spread_radius: px(0.),
+                    }],
+                );
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
+}
+
+/// Transmit the backplate, not the text: pigment alpha applies to the fill
+/// only. Popovers above text can replace the fill with an opaque surface.
+pub(crate) fn glass(c: Chrome) -> Div {
+    div()
+        .rounded(PANE_RADIUS)
+        .bg(linear_gradient(
+            148.,
+            linear_color_stop(tint(c.surface, 0.92), 0.),
+            linear_color_stop(tint(c.surface, 0.43), 1.),
+        ))
+        .border_1()
+        .border_color(tint(c.rail_ink, 0.22))
+        .shadow(vec![BoxShadow {
+            color: tint(c.rail, 0.19),
+            offset: point(px(0.), px(5.)),
+            blur_radius: px(15.),
+            spread_radius: px(-4.),
+        }])
+}
+
+/// Consent controls must remain legible even if a contributed theme deliberately
+/// chooses indistinguishable foreground and background colors.
+pub(super) struct TrustedChrome(pub(super) Chrome);
+
+impl gpui::Global for TrustedChrome {}
+
+impl TrustedChrome {
+    pub(super) fn current(cx: &App) -> Chrome {
+        cx.try_global::<Self>().map_or(Chrome::LIGHT, |c| c.0)
     }
 }
 
@@ -178,8 +179,7 @@ pub(super) fn status_chip(c: Chrome, state: AgentState) -> Div {
         .gap(XS)
         .px(SM)
         .rounded_full()
-        .border_1()
-        .border_color(rgb(c.edge))
+        .bg(tint(color, 0.09))
         .text_color(rgb(color))
         .text_size(CAPTION)
         .child(activity_dot(color, true))
@@ -228,12 +228,3 @@ impl Render for Hint {
 pub(super) fn hint(text: impl Into<SharedString>, cx: &mut App) -> AnyView {
     cx.new(|_| Hint(text.into())).into()
 }
-
-// The base sixteen terminal slots are palette roles. Indexed 16–255 and
-// explicit RGB remain wire colors, not application-theme overrides.
-pub(super) const TERMINAL_INK: u32 = 0xcdd7ce;
-pub(super) const TERMINAL_CURSOR: u32 = 0xcdd7ce;
-pub(super) const ANSI: [u32; 16] = [
-    0x29322d, 0xe68f93, 0x48db91, 0xdcbe73, 0x87b4e5, 0xbd85e8, 0x78c1bc, 0xcdd7ce, 0x87918c,
-    0xffa0a5, 0x60eda7, 0xf5d583, 0xa6cefb, 0xd59dfc, 0x97d9cf, 0xf2f5f3,
-];

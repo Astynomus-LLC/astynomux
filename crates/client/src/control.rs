@@ -154,6 +154,23 @@ impl DaemonClient {
         .context("close pane")
     }
 
+    /// Never fall back to close_pane: an old peer or a lost sibling must not
+    /// turn a split-tab close into deletion of the session.
+    pub async fn close_split_pane(
+        &self,
+        session: u64,
+        pane: u64,
+        launch: Option<u64>,
+    ) -> Result<()> {
+        self.acknowledged(Request::CloseSplitPane {
+            session,
+            pane,
+            launch,
+        })
+        .await
+        .context("close split pane")
+    }
+
     pub async fn resize(&self, session: u64, pane: u64, cols: u16, rows: u16) -> Result<()> {
         self.acknowledged(Request::Resize {
             session,

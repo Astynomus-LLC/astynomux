@@ -1,4 +1,4 @@
-//! Session discovery, addressed controls and live pane views over the local daemon protocol.
+//! Session discovery, addressed controls and live pane views over the daemon protocol.
 //! Starting the daemon is explicit; dropping a client only releases its connections.
 
 pub mod browser_tools;
@@ -6,10 +6,14 @@ mod connection;
 mod control;
 mod conversation_stream;
 mod feed;
+pub mod keys;
 mod launch;
 mod pane;
+mod relay;
+mod ssh;
 #[cfg(test)]
 mod test_socket;
+pub mod theme;
 mod tree_stream;
 
 pub use astynomux_core::{
@@ -20,15 +24,17 @@ pub use astynomux_core::{
     protocol::{
         ForegroundInfo, GRAPHIC_CELL_HEIGHT, GRAPHIC_CELL_WIDTH, GraphicImage, Input, Key,
         MAX_IMAGE_DIMENSION, Marks, Paint, PaneMode, Placement, PullRequestLink, Row, Run,
-        SessionDetails, SessionInfo, Settlement, SettlementUndo, Style,
+        SessionDetails, SessionInfo, Settlement, SettlementUndo, Style, VERSION, Version,
     },
     surface,
 };
-pub use connection::DaemonClient;
+pub use connection::{DaemonClient, RecoveryStatus, WatchView};
 pub use conversation_stream::{ConversationCut, ConversationView};
 pub use feed::*;
 pub use launch::ensure_daemon;
 pub use pane::{Grid, PaneView};
+pub use relay::{PreparedRotation, RelayHost, connect_relay, prepare_rotation, serve_relay};
+pub use ssh::{SshChallenge, SshConnection, SshHost, connect_ssh};
 pub use tree_stream::{TreeCut, TreeView};
 
 #[cfg(test)]

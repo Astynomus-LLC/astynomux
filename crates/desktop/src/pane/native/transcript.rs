@@ -6,7 +6,7 @@ use std::{
 };
 
 use astynomux_client::{
-    TreeCut, TreeView,
+    TreeCut,
     surface::{Region, UiKind, UiNode, UiTree, ViewportHint},
 };
 use gpui::{
@@ -304,9 +304,7 @@ impl Transcript {
         list(self.list.clone(), move |i, _, cx| {
             pane.update(cx, |pane, cx| {
                 let view = pane.tree_view()?.borrow();
-                let TreeView::Ready(cut) = &*view else {
-                    return None;
-                };
+                let cut = view.snapshot()?;
                 let tree = cut.tree.as_ref()?;
                 if (cut.generation, cut.revision, tree.id) != scope {
                     return None;

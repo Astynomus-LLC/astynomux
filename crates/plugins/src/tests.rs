@@ -21,7 +21,7 @@ impl Case {
         let dir = tempfile::tempdir()?;
         let config = dir.path().join("config");
         Ok(Self {
-            host: Host::open(&config)?,
+            host: Host::open(&config, None)?,
             config,
             _dir: dir,
         })
@@ -37,12 +37,12 @@ impl Case {
             }))?,
         )?;
         fs::write(folder.join("main.js"), source)?;
-        self.host.apply(Action::Install(folder))
+        Ok(self.host.apply(Action::Install(folder))?.0)
     }
 
     fn call(&mut self, id: &str, cmd: &str, args: Value) -> Result<Value> {
         let generation = self.host.entry(id)?.generation;
-        let message = self.host.apply(Action::Invoke {
+        let (message, _) = self.host.apply(Action::Invoke {
             id: id.into(),
             generation,
             command: cmd.into(),
@@ -53,13 +53,26 @@ impl Case {
         )?)
     }
 
+    fn shortcut(&mut self, id: &str, command: &str, shortcut: Shortcut) -> Result<String> {
+        self.host
+            .apply(Action::SetShortcut {
+                id: id.into(),
+                generation: self.host.entry(id)?.generation,
+                command: command.into(),
+                shortcut,
+            })
+            .map(|(message, _)| message)
+    }
+
     fn grant(&mut self, id: &str, permission: Permission, allow: bool) -> Result<String> {
-        self.host.apply(Action::Grant {
-            id: id.into(),
-            generation: self.host.entry(id)?.generation,
-            permission,
-            allow,
-        })
+        self.host
+            .apply(Action::Grant {
+                id: id.into(),
+                generation: self.host.entry(id)?.generation,
+                permission,
+                allow,
+            })
+            .map(|(message, _)| message)
     }
 }
 
@@ -90,7 +103,7 @@ fn documented_consumer_installs_calls_unloads_and_reloads() -> Result<()> {
     let mut case = Case::new()?;
     println!("{}", case.install("desk", source, &[])?);
     assert!(case.call("desk", "count", Value::Null).is_err());
-    println!("{}", case.host.apply(Action::Enable("desk".into()))?);
+    println!("{}", case.host.apply(Action::Enable("desk".into()))?.0);
     let info = &case.host.snapshot().plugins["desk"];
     let first = info.generation;
     assert!(info.loaded && info.grants.is_empty());
@@ -123,7 +136,7 @@ fn documented_consumer_installs_calls_unloads_and_reloads() -> Result<()> {
     assert!(
         matches!(&active.plugins["desk"].ui.panes["desk"].view, View::Row{children} if matches!(&children[0], View::Text{text} if text == "blocked"))
     );
-    println!("{}", case.host.apply(Action::Disable("desk".into()))?);
+    println!("{}", case.host.apply(Action::Disable("desk".into()))?.0);
     assert_eq!(
         case.host.snapshot().plugins["desk"].ui.as_ref(),
         &Contributions::default()
@@ -131,7 +144,7 @@ fn documented_consumer_installs_calls_unloads_and_reloads() -> Result<()> {
     assert!(!case.host.has_hooks());
     assert!(case.call("desk", &command, Value::Null).is_err());
     case.host.apply(Action::Enable("desk".into()))?;
-    println!("{}", case.host.apply(Action::Reload("desk".into()))?);
+    println!("{}", case.host.apply(Action::Reload("desk".into()))?.0);
     assert!(
         case.host
             .apply(Action::Invoke {
@@ -146,7 +159,7 @@ fn documented_consumer_installs_calls_unloads_and_reloads() -> Result<()> {
     println!("fresh instance, durable count = 2; stale control refused");
     let config = case.config.clone();
     drop(case.host);
-    let reopened = Host::open(&config)?;
+    let reopened = Host::open(&config, None)?;
     assert_eq!(
         reopened.snapshot().plugins["desk"].ui.status["counter"].text,
         "2"
@@ -166,6 +179,18 @@ fn undeclared_and_ungranted_calls_are_refused_even_from_commands() -> Result<()>
     let mut case = Case::new()?;
     for (id, declarations) in [("none", vec![]), ("declared", vec!["exec", "network"])] {
         case.install(id, source, &declarations)?;
+        if declarations.is_empty() {
+            let error = format!(
+                "{:#}",
+                case.host.apply(Action::Enable(id.into())).unwrap_err()
+            );
+            assert!(
+                error.contains("exec") && error.contains("network"),
+                "{error}"
+            );
+            assert!(!case.host.snapshot().plugins[id].loaded);
+            continue;
+        }
         case.host.apply(Action::Enable(id.into()))?;
         for (command, arg, permission) in [
             ("process", Value::Null, "exec"),
@@ -319,6 +344,113 @@ fn roster_hooks_receive_exact_replacements_and_do_not_subscribe_to_classificatio
     Ok(())
 }
 
+#[test]
+fn workspace_selection_reseeds_on_reload_without_replaying_transitions() -> Result<()> {
+    let mut case = Case::new()?;
+    case.install(
+        "reader",
+        r#"
+        const seen = [];
+        api.workspace.subscribeSelection((s,p) => seen.push([s,p]));
+        api.commands.register("seen", "Seen", () => seen);
+        "#,
+        &[],
+    )?;
+    case.host.apply(Action::Enable("reader".into()))?;
+    let session = u64::MAX;
+    for pane in [None, Some(5), Some(5), Some(9)] {
+        case.host.select(Some((session, pane)));
+    }
+    let id = session.to_string();
+    assert_eq!(
+        case.call("reader", "seen", Value::Null)?,
+        json!([[null, null], [id, null], [id, "5"], [id, "9"]])
+    );
+    case.host.apply(Action::Reload("reader".into()))?;
+    case.host.select(None);
+    assert_eq!(
+        case.call("reader", "seen", Value::Null)?,
+        json!([[id, "9"], [null, null]])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_commands_survive_coalesced_paint_without_replay() -> Result<()> {
+    let dir = TempDir::new()?;
+    let script = dir.path().join("jump.js");
+    fs::write(
+        &script,
+        r#"
+        let selected;
+        api.workspace.subscribeSelection((s,p) => selected = p === null ? [s] : [s,p]);
+        api.commands.register("go", "Jump", () => api.workspace.focusSession(...selected));
+        api.commands.register("fail", "Fail", () => { api.workspace.focusSession("99"); throw "no"; });
+        api.commands.register("finished", "Finished", () => "done");
+        "#,
+    )?;
+    let (mut plugins, mut updates) =
+        DesktopPlugins::start(dir.path().join("config"), tokio::runtime::Handle::current());
+    plugins.send(Action::Install(script))?;
+    plugins.send(Action::Enable("jump".into()))?;
+    let deadline = std::time::Duration::from_secs(5);
+    let generation = tokio::time::timeout(
+        deadline,
+        updates.wait_for(|s| s.plugins.get("jump").is_some_and(|p| p.loaded)),
+    )
+    .await??
+    .plugins["jump"]
+        .generation;
+    let command = |name: &str| Action::Invoke {
+        id: "jump".into(),
+        generation,
+        command: name.into(),
+        args: Value::Null,
+    };
+    for pane in 1..=7 {
+        plugins.select(Some((u64::MAX, Some(pane))));
+    }
+    plugins.send(command("go"))?;
+    for session in 1..=3 {
+        plugins.select(Some((session, None)));
+    }
+    plugins.send(command("go"))?;
+    plugins.send(command("fail"))?;
+    plugins.send(command("finished"))?;
+    tokio::time::timeout(
+        deadline,
+        updates.wait_for(|s| s.feedback.as_deref() == Some("jump.finished: \"done\"")),
+    )
+    .await??;
+    for (session, pane) in [(u64::MAX, Some(7)), (3, None)] {
+        assert_eq!(
+            plugins.next_navigation(),
+            Some(Navigation {
+                id: "jump".into(),
+                generation,
+                session,
+                pane
+            })
+        );
+    }
+    assert_eq!(plugins.next_navigation(), None);
+
+    // A delayed click on the retired generation cannot retarget the new VM.
+    plugins.send(Action::Reload("jump".into()))?;
+    plugins.send(command("go"))?;
+    tokio::time::timeout(
+        deadline,
+        updates.wait_for(|s| {
+            s.feedback
+                .as_deref()
+                .is_some_and(|m| m.contains("not dispatched"))
+        }),
+    )
+    .await??;
+    assert_eq!(plugins.next_navigation(), None);
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn releasing_last_roster_hook_cancels_the_in_flight_control_socket() -> Result<()> {
@@ -396,6 +528,142 @@ fn broken_or_conflicting_contributions_cannot_dispatch_foreign_commands() -> Res
         assert_eq!(snapshot.plugins[id].ui.as_ref(), &Contributions::default());
     }
     assert_eq!(case.call("one", "go", Value::Null)?, 42);
+    Ok(())
+}
+
+#[test]
+fn user_shortcuts_survive_edits_and_refused_changes_without_restarting_the_vm() -> Result<()> {
+    let mut case = Case::new()?;
+    let script = "
+        let n = 0;
+        api.commands.register('count', 'Count', () => ++n);
+        api.commands.register('stop', 'Stop', () => 0);
+        api.keys.bind('ctrl-alt-k', 'count');
+        api.keys.bind('ctrl-alt-1', 'count');
+        api.keys.bind('ctrl-alt-s', 'stop');
+    ";
+    case.install("desk", script, &[])?;
+    case.host.apply(Action::Enable("desk".into()))?;
+    assert_eq!(case.call("desk", "count", Value::Null)?, 1);
+    case.shortcut("desk", "count", Shortcut::Bind("ctrl-alt-9".into()))?;
+    for chord in [
+        "ctrl-alt-s",
+        "ctrl-alt-w",
+        "ctrl-alt-shift-6",
+        "ctrl-alt-aa",
+    ] {
+        assert!(
+            case.shortcut("desk", "count", Shortcut::Bind(chord.into()))
+                .is_err()
+        );
+    }
+    let pending = case.config.join("plugin-host/policy.pending");
+    fs::create_dir(&pending)?;
+    assert!(case.shortcut("desk", "count", Shortcut::Unbound).is_err());
+    fs::remove_dir(pending)?;
+    let expected = [
+        ("ctrl-alt-9".into(), "count".into()),
+        ("ctrl-alt-s".into(), "stop".into()),
+    ]
+    .into();
+    assert_eq!(case.host.snapshot().plugins["desk"].ui.keys, expected);
+    assert_eq!(case.call("desk", "count", Value::Null)?, 2);
+    let stale = case.host.entry("desk")?.generation;
+    let path = case.config.join("plugins/desk/main.js");
+    assert_eq!(fs::read_to_string(&path)?, script);
+    fs::write(&path, script.replace("ctrl-alt-k", "ctrl-alt-g"))?;
+    case.host.apply(Action::Reload("desk".into()))?;
+    assert!(
+        case.host
+            .apply(Action::SetShortcut {
+                id: "desk".into(),
+                generation: stale,
+                command: "count".into(),
+                shortcut: Shortcut::Default,
+            })
+            .is_err()
+    );
+    assert_eq!(case.host.snapshot().plugins["desk"].ui.keys, expected);
+    drop(case.host);
+    case.host = Host::open(&case.config, None)?;
+    assert_eq!(case.host.snapshot().plugins["desk"].ui.keys, expected);
+    case.shortcut("desk", "count", Shortcut::Unbound)?;
+    case.host.apply(Action::Disable("desk".into()))?;
+    case.host.apply(Action::Enable("desk".into()))?;
+    assert_eq!(
+        case.host.snapshot().plugins["desk"].ui.keys,
+        [("ctrl-alt-s".into(), "stop".into())].into()
+    );
+    case.shortcut("desk", "count", Shortcut::Default)?;
+    assert_eq!(
+        case.host.snapshot().plugins["desk"].ui.keys,
+        [
+            ("ctrl-alt-g".into(), "count".into()),
+            ("ctrl-alt-1".into(), "count".into()),
+            ("ctrl-alt-s".into(), "stop".into()),
+        ]
+        .into()
+    );
+    Ok(())
+}
+
+#[test]
+fn conflicting_candidate_can_be_rebound_without_displacing_incumbent() -> Result<()> {
+    let mut case = Case::new()?;
+    let source = "
+        api.commands.register('jump', 'Jump', () => 1);
+        api.commands.register('hide', 'Hide', () => 2);
+        api.keys.bind('ctrl-alt-j', 'jump');
+        api.keys.bind('ctrl-alt-h', 'hide');
+    ";
+    case.install("first", source, &[])?;
+    case.install("second", source, &[])?;
+    case.host.apply(Action::Enable("first".into()))?;
+    assert!(case.host.apply(Action::Enable("second".into())).is_err());
+    let cut = case.host.snapshot();
+    assert!(cut.plugins["second"].blocked_shortcuts.contains("jump"));
+    assert!(cut.plugins["second"].ui.commands.is_empty());
+    assert!(case.call("second", "jump", Value::Null).is_err());
+    assert!(
+        case.shortcut("second", "jump", Shortcut::Bind("ctrl-alt-h".into()))
+            .is_err()
+    );
+    case.shortcut("second", "jump", Shortcut::Bind("ctrl-alt-n".into()))?;
+    case.shortcut("second", "hide", Shortcut::Unbound)?;
+    case.host.apply(Action::Reload("second".into()))?;
+    assert!(case.shortcut("second", "jump", Shortcut::Default).is_err());
+    assert!(
+        case.shortcut("first", "hide", Shortcut::Bind("ctrl-alt-n".into()))
+            .is_err()
+    );
+    assert_eq!(
+        case.host.snapshot().plugins["second"].ui.keys,
+        [("ctrl-alt-n".into(), "jump".into())].into()
+    );
+    assert_eq!(
+        case.host.snapshot().plugins["first"].ui.keys,
+        cut.plugins["first"].ui.keys
+    );
+    // A new default in a later script may collide with this plugin's own
+    // user preference; it must not silently replace it.
+    fs::write(
+        case.config.join("plugins/second/main.js"),
+        format!(
+            "{source}api.commands.register('other','Other',()=>0);api.keys.bind('ctrl-alt-n','other');"
+        ),
+    )?;
+    assert!(case.host.apply(Action::Reload("second".into())).is_err());
+    assert!(!case.host.snapshot().plugins["second"].loaded);
+    case.shortcut("second", "other", Shortcut::Unbound)?;
+    case.host.apply(Action::Reload("second".into()))?;
+    assert_eq!(
+        case.host.snapshot().plugins["second"].ui.keys["ctrl-alt-n"],
+        "jump"
+    );
+    assert_eq!(
+        case.host.snapshot().plugins["first"].ui.keys,
+        cut.plugins["first"].ui.keys
+    );
     Ok(())
 }
 
@@ -533,6 +801,53 @@ fn a_quiet_replica_syncs_membership_and_keeps_its_cursor_across_reload() -> Resu
 }
 
 #[test]
+fn refused_shortcut_cannot_change_owner_on_restart_or_save() -> Result<()> {
+    let mut case = Case::new()?;
+    let source = "api.commands.register('go','Go',()=>1);api.keys.bind('ctrl-alt-j','go');";
+    case.install("zen", source, &[])?;
+    let script = case._dir.path().join("aardvark.js");
+    fs::write(&script, source)?;
+    case.host.apply(Action::Install(script))?;
+    case.host.apply(Action::Enable("zen".into()))?;
+    assert!(case.host.apply(Action::Enable("aardvark".into())).is_err());
+
+    // Cold discovery sees aardvark first. Persisting only enabled=true
+    // would hand it the key before the incumbent has registered.
+    drop(case.host);
+    case.host = Host::open(&case.config, None)?;
+    let cut = case.host.snapshot();
+    assert_eq!(cut.plugins["zen"].ui.keys["ctrl-alt-j"], "go");
+    assert!(!cut.plugins["aardvark"].loaded);
+    assert!(cut.plugins["aardvark"].blocked_shortcuts.contains("go"));
+    assert!(case.call("aardvark", "go", Value::Null).is_err());
+    // A retry can discover a pending incumbent edit too. The incumbent's
+    // temporary lack of a live VM does not make its key available.
+    fs::write(
+        case.config.join("plugins/zen/main.js"),
+        format!("{source}\n"),
+    )?;
+    assert!(case.host.apply(Action::Reload("aardvark".into())).is_err());
+
+    case.host.apply(Action::Disable("zen".into()))?;
+    fs::write(
+        case.config.join("plugins/aardvark.js"),
+        format!("{source}\n"),
+    )?;
+    case.host.discover(None)?;
+    assert!(!case.host.snapshot().plugins["aardvark"].loaded);
+    // Explicitly retry after releasing the incumbent; future cold starts
+    // must now restore the new owner rather than the disabled instance.
+    case.host.apply(Action::Reload("aardvark".into()))?;
+    drop(case.host);
+    case.host = Host::open(&case.config, None)?;
+    assert_eq!(
+        case.host.snapshot().plugins["aardvark"].ui.keys["ctrl-alt-j"],
+        "go"
+    );
+    Ok(())
+}
+
+#[test]
 fn mod_edits_and_authority_are_independent_of_installed_packages() -> Result<()> {
     let mut case = Case::new()?;
     let pkg = r#"
@@ -556,8 +871,6 @@ fn mod_edits_and_authority_are_independent_of_installed_packages() -> Result<()>
         r#"
         api.storage.set("starts", (api.storage.get("starts") ?? 0) + 1);
         api.commands.register("value", "Value", () => [api.storage.get("owner"), api.storage.get("starts")]);
-        api.commands.register("process", "Process", () => api.exec.run(["git","--version"]));
-        api.commands.register("request", "Request", () => api.network.request({method:"GET",url:"file:///"}));
     "#,
     )?;
     let id = "mod:desk";
@@ -566,13 +879,8 @@ fn mod_edits_and_authority_are_independent_of_installed_packages() -> Result<()>
     assert!(case.call(id, "value", Value::Null).is_err());
     case.host.apply(Action::Enable(id.into()))?;
     assert_eq!(case.call(id, "value", Value::Null)?, json!([null, 1]));
-    for (command, permission) in [
-        ("process", Permission::Exec),
-        ("request", Permission::Network),
-    ] {
+    for permission in [Permission::Exec, Permission::Network] {
         assert!(case.grant(id, permission, true).is_err());
-        let err = case.call(id, command, Value::Null).unwrap_err();
-        assert!(format!("{err:#}").contains("must be declared and granted"));
     }
     case.host.refresh_config();
     assert_eq!(case.call(id, "value", Value::Null)?, json!([null, 1]));
@@ -669,7 +977,7 @@ fn rejected_mod_saves_keep_commands_cut_and_durable_store_until_atomic_replaceme
             .contains("changed")
     );
     drop(case.host);
-    case.host = Host::open(&case.config)?;
+    case.host = Host::open(&case.config, None)?;
     assert_eq!(case.call(id, "next", Value::Null)?, "old/new/blocked/new");
     Ok(())
 }
@@ -688,7 +996,7 @@ fn disabled_deleted_and_cloned_mods_never_execute_until_enabled() -> Result<()> 
     fs::write(&path, format!("{source}\n// edited"))?;
     case.host.refresh_config();
     drop(case.host);
-    case.host = Host::open(&case.config)?;
+    case.host = Host::open(&case.config, None)?;
     assert!(!case.host.snapshot().plugins["mod:count"].loaded);
     case.host.apply(Action::Enable("mod:count".into()))?;
     assert_eq!(case.call("mod:count", "starts", Value::Null)?, 2);
@@ -702,7 +1010,7 @@ fn disabled_deleted_and_cloned_mods_never_execute_until_enabled() -> Result<()> 
     assert!(!case.host.snapshot().plugins.contains_key("mod:count"));
     fs::write(&path, source)?;
     drop(case.host);
-    case.host = Host::open(&case.config)?;
+    case.host = Host::open(&case.config, None)?;
     assert!(!case.host.snapshot().plugins["mod:count"].enabled);
     case.host.apply(Action::Enable("mod:copy".into()))?;
     assert_eq!(case.call("mod:copy", "starts", Value::Null)?, 1);
@@ -710,11 +1018,11 @@ fn disabled_deleted_and_cloned_mods_never_execute_until_enabled() -> Result<()> 
 }
 
 #[test]
-fn reference_write_failure_does_not_disable_the_host() -> Result<()> {
+fn unreadable_reference_blocks_guest_code_until_repaired() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let reference = dir.path().join("AGENTS.md");
     fs::create_dir(&reference)?;
-    let mut host = Host::open(dir.path())?;
+    let mut host = Host::open(dir.path(), None)?;
     assert!(
         host.snapshot()
             .problems
@@ -725,11 +1033,13 @@ fn reference_write_failure_does_not_disable_the_host() -> Result<()> {
         dir.path().join("mods/hello.js"),
         "api.commands.register('hi','Hi',()=>42);",
     )?;
-    host.apply(Action::Enable("mod:hello".into()))?;
-    assert!(host.snapshot().plugins["mod:hello"].loaded);
+    assert!(host.apply(Action::Enable("mod:hello".into())).is_err());
+    assert!(!host.snapshot().plugins["mod:hello"].loaded);
     fs::remove_dir(&reference)?;
     host.refresh_config();
     assert!(reference.is_file());
+    host.apply(Action::Reload("mod:hello".into()))?;
+    assert!(host.snapshot().plugins["mod:hello"].loaded);
     assert!(
         !host
             .snapshot()
@@ -862,5 +1172,206 @@ fn board_pages_running_classified_agents_and_reconciles_on_shrink() -> Result<()
         matches!(&case.host.snapshot().plugins[owner].ui.panes["board"].view,
         View::Text {text} if text.contains("No running agents"))
     );
+    Ok(())
+}
+
+#[test]
+fn mod_revert_preserves_live_closures_and_cold_fallback_keeps_rejected_bytes() -> Result<()> {
+    let mut case = Case::new()?;
+    let path = case.config.join("mods/editor.js");
+    let good = "let n=0; api.commands.register('next','Next',()=>++n);";
+    let bad = "// unfinished edit\napi.commands.missing();\napi.exec.run([]);";
+    let id = "mod:editor";
+    fs::write(&path, good)?;
+    case.host.apply(Action::Enable(id.into()))?;
+    assert_eq!(case.call(id, "next", Value::Null)?, 1);
+    fs::write(&path, bad)?;
+    case.host.files_changed(false, true);
+    let notice = case.host.snapshot().validation.pop().unwrap();
+    assert!(
+        notice.can_revert
+            && notice.message.contains("editor.js:2")
+            && notice.message.contains("editor.js:3"),
+        "{}",
+        notice.message
+    );
+    case.host.apply(Action::Revert(notice.path))?;
+    assert_eq!(fs::read_to_string(&path)?, good);
+    assert_eq!(case.call(id, "next", Value::Null)?, 2);
+    drop(case.host);
+    fs::write(&path, bad)?;
+    case.host = Host::open(&case.config, None)?;
+    assert_eq!(case.call(id, "next", Value::Null)?, 1);
+    assert_eq!(fs::read_to_string(&path)?, bad);
+    assert!(
+        case.host.snapshot().validation[0]
+            .message
+            .contains("keeping last working mod")
+    );
+    Ok(())
+}
+
+#[test]
+fn render_failure_requires_an_explicit_check_of_the_exact_repair() -> Result<()> {
+    let mut case = Case::new()?;
+    let path = case.config.join("plugins/board.js");
+    let broken = "api.panes.registerRenderer('board','Board',1,()=>{\nthrow Error('boom')});\napi.commands.register('alive','Alive',()=>42);";
+    let good = "api.panes.registerRenderer('board','Board',1,()=>({type:'text',text:'repaired'}));";
+    fs::write(&path, broken)?;
+    case.host.apply(Action::Enable("board".into()))?;
+    assert!(
+        matches!(&case.host.snapshot().plugins["board"].ui.panes["board"].view, View::RenderError{message} if message.contains("board.js:2:") && message.contains("boom"))
+    );
+    assert_eq!(case.call("board", "alive", Value::Null)?, 42);
+    assert!(format!("{:#}", check_file(&case.config, &path).unwrap_err()).contains("boom"));
+    fs::write(&path, good)?;
+    assert!(case.host.apply(Action::Reload("board".into())).is_err());
+    assert_eq!(case.call("board", "alive", Value::Null)?, 42);
+    check_file(&case.config, &path)?;
+    fs::write(&path, format!("{good}\n"))?;
+    assert!(case.host.apply(Action::Reload("board".into())).is_err());
+    fs::write(&path, good)?;
+    case.host.apply(Action::Reload("board".into()))?;
+    assert!(
+        matches!(&case.host.snapshot().plugins["board"].ui.panes["board"].view, View::Text{text} if text == "repaired")
+    );
+    Ok(())
+}
+
+#[test]
+fn offline_check_cannot_resolve_a_removed_or_changed_provider_from_the_last_cut() -> Result<()> {
+    let mut case = Case::new()?;
+    let script = case.config.join("mods/surface.js");
+    fs::write(
+        &script,
+        "api.panes.register('board','Board',{type:'text',text:'hello'});",
+    )?;
+    case.host.apply(Action::Enable("mod:surface".into()))?;
+    let layout = case.config.join("layouts/desk.json");
+    let mut document = window_config::WindowLayout::default();
+    document.pane_grid.panes.push("mod:surface.board".into());
+    fs::write(&layout, serde_json::to_string(&document)?)?;
+    check_file(&case.config, &layout)?;
+    drop(case.host);
+    check_file(&case.config, &layout)?;
+    fs::write(&script, "// board removed")?;
+    assert!(
+        format!("{:#}", check_file(&case.config, &layout).unwrap_err())
+            .contains("mod:surface.board")
+    );
+    fs::remove_file(&script)?;
+    assert!(
+        format!("{:#}", check_file(&case.config, &layout).unwrap_err())
+            .contains("mod:surface.board")
+    );
+    Ok(())
+}
+
+#[test]
+fn unchanged_save_applies_the_exact_mod_authorized_by_check() -> Result<()> {
+    let mut case = Case::new()?;
+    let path = case.config.join("mods/probe.js");
+    let id = "mod:probe";
+    fs::write(
+        &path,
+        "api.panes.registerRenderer('board','Board',1,()=>{throw Error('fault')});",
+    )?;
+    case.host.apply(Action::Enable(id.into()))?;
+    let repair = "api.panes.registerRenderer('board','Board',1,()=>({type:'text',text:'fixed'}));";
+    fs::write(&path, repair)?;
+    case.host.files_changed(false, true);
+    let cut = case.host.snapshot();
+    let broken = &cut.plugins[id];
+    assert!(matches!(
+        broken.ui.panes["board"].view,
+        View::RenderError { .. }
+    ));
+    case.host.apply(Action::Check(path.clone()))?;
+    assert_eq!(case.host.entries[id].generation, broken.generation);
+    fs::write(&path, repair)?;
+    case.host.files_changed(false, true);
+    let cut = case.host.snapshot();
+    assert!(cut.plugins[id].generation != broken.generation);
+    assert!(matches!(&cut.plugins[id].ui.panes["board"].view,View::Text{text} if text == "fixed"));
+    Ok(())
+}
+
+#[test]
+fn unrecoverable_save_keeps_the_old_generation_and_its_private_store() -> Result<()> {
+    let mut case = Case::new()?;
+    let id = "mod:counter";
+    let path = case.config.join("mods/counter.js");
+    let source =
+        "api.storage.set('n',1); api.commands.register('get','Get',()=>api.storage.get('n'));";
+    fs::write(&path, source)?;
+    case.host.apply(Action::Enable(id.into()))?;
+    let generation = case.host.entries[id].generation;
+    let checkpoint = case.config.join("plugin-host/validation/mod-counter.js");
+    fs::remove_file(&checkpoint)?;
+    fs::create_dir(checkpoint)?;
+    fs::write(&path, source.replace("'n',1", "'n',2"))?;
+    case.host.files_changed(false, true);
+    assert_eq!(case.host.entries[id].generation, generation);
+    assert_eq!(case.call(id, "get", Value::Null)?, 1);
+    let (independent, _) = Broker::for_mod("counter", case.host.catalog.state_dir())?;
+    assert_eq!(
+        independent.invoke(
+            "storage.get",
+            json!("n"),
+            Instant::now() + std::time::Duration::from_secs(2)
+        )?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn config_install_selects_only_valid_layouts_and_never_replaces_user_files() -> Result<()> {
+    let mut case = Case::new()?;
+    let source = case._dir.path().join("workshop.json");
+    let good = include_str!("../examples/kanban.json");
+    fs::write(&source, good)?;
+    case.host.apply(Action::Install(source.clone()))?;
+    let installed = case.config.join("layouts/workshop.json");
+    assert_eq!(fs::read_to_string(&installed)?, good);
+    assert_eq!(case.host.snapshot().window.active, "workshop");
+    case.host.apply(Action::SelectLayout("default".into()))?;
+
+    fs::write(&source, window_config::DEFAULT_JSON)?;
+    assert!(case.host.apply(Action::Install(source)).is_err());
+    assert_eq!(fs::read_to_string(&installed)?, good);
+    let invalid = case._dir.path().join("invalid.json");
+    fs::write(&invalid, "{}")?;
+    assert!(case.host.apply(Action::Install(invalid)).is_err());
+    assert!(!case.config.join("layouts/invalid.json").exists());
+    assert_eq!(case.host.snapshot().window.active, "default");
+    Ok(())
+}
+
+#[test]
+fn external_mod_install_checks_authority_and_does_not_inherit_enablement() -> Result<()> {
+    let mut case = Case::new()?;
+    let folder = case._dir.path().join("mods");
+    fs::create_dir(&folder)?;
+    let script = folder.join("triage.js");
+    let installed = case.config.join("mods/triage.js");
+    fs::write(
+        &script,
+        "api.network.request({method:'GET',url:'https://example.org'});",
+    )?;
+    assert!(case.host.apply(Action::Install(script.clone())).is_err());
+    assert!(!installed.exists());
+
+    let good = include_str!("../examples/longest-waiting.js");
+    fs::write(&script, good)?;
+    case.host.apply(Action::Install(script.clone()))?;
+    assert!(!case.host.snapshot().plugins["mod:triage"].loaded);
+    case.host.apply(Action::Enable("mod:triage".into()))?;
+    assert!(case.host.snapshot().plugins["mod:triage"].loaded);
+    fs::remove_file(&installed)?;
+    case.host.apply(Action::Install(script))?;
+    let cut = case.host.snapshot();
+    assert!(!cut.plugins["mod:triage"].enabled && !cut.plugins["mod:triage"].loaded);
+    assert_eq!(fs::read_to_string(installed)?, good);
     Ok(())
 }

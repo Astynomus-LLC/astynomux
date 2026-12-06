@@ -5,7 +5,7 @@ mod disk;
 #[cfg(test)]
 mod tests;
 
-use std::{borrow::Cow, collections::BTreeSet, fmt, marker::PhantomData};
+use std::{borrow::Cow, collections::BTreeSet, fmt, marker::PhantomData, sync::LazyLock};
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{
@@ -18,12 +18,15 @@ use serde::{
 
 use crate::api::valid_id;
 pub use disk::is_shipped_mod;
-pub(crate) use disk::{ConfigFiles, ModScan, open_root, write_generated};
+pub(crate) use disk::{ConfigFiles, ModScan, check_managed, open_root, write_generated};
 
 const DEFAULT: &str = "default";
 pub(crate) const DEFAULT_JSON: &str = include_str!("window_config/default.json");
 const MAX_PANELS: usize = 128;
 const MAX_PANE_TILES: usize = 8;
+pub(crate) const MAX_LAYOUT: usize = 16 * 1024;
+pub(crate) static LAYOUT_SCHEMA: LazyLock<Schema> =
+    LazyLock::new(|| schemars::schema_for!(WindowLayout));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -46,6 +49,15 @@ pub enum Flow {
     Column,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentBoard {
+    #[default]
+    Hidden,
+    Above,
+    Below,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Slot {
@@ -63,6 +75,10 @@ pub struct PaneGrid {
     #[serde(deserialize_with = "slot_order")]
     #[schemars(extend("uniqueItems" = true))]
     pub order: [Slot; 3],
+    /// Place the five normalized agent-state columns above or below the workspace.
+    /// Omit this field to keep the plain session grid.
+    #[serde(default, deserialize_with = "word")]
+    pub agent_board: AgentBoard,
     /// Optional native client-side panes tiled after the session grid, along its axis.
     #[serde(
         default,
@@ -114,7 +130,7 @@ where
     d.deserialize_map(Fields(PhantomData))
 }
 
-fn parse_document<T: DeserializeOwned>(text: &str) -> serde_json::Result<T> {
+pub(crate) fn parse_document<T: DeserializeOwned>(text: &str) -> serde_json::Result<T> {
     let mut d = serde_json::Deserializer::from_str(text);
     let value = object(&mut d)?;
     d.end()?;
@@ -174,11 +190,7 @@ fn selectors<'de, D: Deserializer<'de>>(
     }
     let mut seen = BTreeSet::new();
     for selector in &refs {
-        if !(wildcard && selector == "*")
-            && !selector.split_once('.').is_some_and(|(owner, local)| {
-                valid_id(owner.strip_prefix("mod:").unwrap_or(owner)) && valid_id(local)
-            })
-        {
+        if !(wildcard && selector == "*") && !valid_reference(selector) {
             return Err(D::Error::custom(format!(
                 "invalid surface reference '{selector}'"
             )));
@@ -190,6 +202,17 @@ fn selectors<'de, D: Deserializer<'de>>(
         }
     }
     Ok(refs)
+}
+
+/// Whether a name can identify an installed layout or mod (without its extension).
+pub fn valid_asset_slug(name: &str) -> bool {
+    valid_id(name)
+}
+
+pub(crate) fn valid_reference(selector: &str) -> bool {
+    selector.split_once('.').is_some_and(|(owner, local)| {
+        valid_id(owner.strip_prefix("mod:").unwrap_or(owner)) && valid_id(local)
+    })
 }
 
 fn panels_schema(_: &mut SchemaGenerator) -> Schema {

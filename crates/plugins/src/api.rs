@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, bail, ensure};
+use astynomux_client::theme::FrameRole;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -195,24 +196,12 @@ fn status_text(value: Value) -> Result<String> {
     Ok(text)
 }
 
-pub(super) const FRAME_ROLES: &[&str] = &[
-    "canvas",
-    "strip",
-    "surface",
-    "selected",
-    "edge",
-    "ink",
-    "muted",
-    "focus",
-    "faint",
-    "accent",
-    "teal",
-    "working",
-    "attention",
-    "done",
-    "blocked",
-    "error",
-];
+pub(crate) fn valid_shortcut(chord: &str) -> bool {
+    matches!(
+        chord.strip_prefix("ctrl-alt-").map(str::as_bytes),
+        Some([b'a'..=b'v' | b'x'..=b'z' | b'0'..=b'9'])
+    )
+}
 
 impl Contributions {
     pub(crate) fn register(
@@ -287,7 +276,7 @@ impl Contributions {
                 let colors: BTreeMap<String, String> = serde_json::from_value(value)?;
                 for (role, color) in &colors {
                     ensure!(
-                        FRAME_ROLES.contains(&role.as_str()),
+                        FrameRole::named(role).is_some(),
                         "unknown frame color: {role}"
                     );
                     ensure!(
@@ -318,11 +307,8 @@ impl Contributions {
 
     pub(crate) fn bind(&mut self, chord: &str, command: &str) -> Result<()> {
         ensure!(
-            matches!(
-                chord.strip_prefix("ctrl-alt-").map(str::as_bytes),
-                Some([b'a'..=b'v' | b'x'..=b'z' | b'0'..=b'9'])
-            ),
-            "expected an available ctrl-alt-LETTER or ctrl-alt-DIGIT shortcut"
+            valid_shortcut(chord),
+            "expected ctrl-alt-LETTER or ctrl-alt-DIGIT; ctrl-alt-w is reserved"
         );
         ensure!(valid_id(command), "invalid local command id");
         insert(&mut self.keys, chord, command.into())

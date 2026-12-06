@@ -12,8 +12,6 @@ use crate::chrome::{
     CAPTION, Chrome, FAMILY, Icon, MD, MICRO, PANE_RADIUS, RADIUS, SM, XXS, hint, icon,
 };
 
-const C: Chrome = Chrome::DARK;
-
 pub(super) fn children<'a>(
     tree: &'a UiTree,
     parent: &'a UiNode,
@@ -41,8 +39,9 @@ fn button(
     input: TreeInput,
     cx: &Context<TerminalPane>,
 ) -> BoxNode {
+    let palette = crate::chrome::TrustedChrome::current(cx);
     el.cursor_pointer()
-        .hover(|s| s.bg(rgb(C.selected)))
+        .hover(move |s| s.bg(rgb(palette.selected)))
         .on_click(cx.listener(move |pane, _, window, cx| {
             cx.stop_propagation();
             pane.tree_input(tree, node, input.clone(), window, cx);
@@ -83,20 +82,21 @@ pub(super) fn render(
     inherited: bool,
     cx: &mut Context<TerminalPane>,
 ) -> AnyElement {
+    let palette = crate::chrome::TrustedChrome::current(cx);
     let p = &node.content;
     let enabled = inherited && p.disabled != Some(true);
     let focused = enabled && tree.focus == Some(node.id);
-    let mut el = layout::flow(layout::frame(node, region), node, parent, tree);
+    let mut el = layout::flow(layout::frame(node, region, palette), node, parent, tree);
     if node.kind == UiKind::Item
         && parent.is_some_and(|list| list.content.selected_child == Some(node.id))
     {
         el = el
-            .bg(rgb(C.selected))
+            .bg(rgb(palette.selected))
             .border_l_2()
-            .border_color(rgb(C.focus));
+            .border_color(rgb(palette.focus));
     }
     if focused && p.editor.is_none() && node.kind != UiKind::Picker {
-        el = el.border_1().border_color(rgb(C.focus));
+        el = el.border_1().border_color(rgb(palette.focus));
     }
     if node.kind != UiKind::Picker {
         el = content(el, tree.id, node, focused, enabled, cx);
@@ -112,9 +112,9 @@ pub(super) fn render(
             .flex_grow()
             .flex_basis(px(176.))
             .rounded(PANE_RADIUS)
-            .bg(rgb(C.surface))
+            .bg(rgb(palette.surface))
             .border_1()
-            .border_color(rgb(C.edge))
+            .border_color(rgb(palette.edge))
             .p(MD)
             .flex()
             .flex_col()
@@ -148,6 +148,7 @@ pub(super) fn render(
         && children(tree, node).all(|ch| preview_only(tree, ch))
     {
         el = el.child(secondary(
+            palette,
             "The application hasn’t shared settings rows in this view.",
         ));
     }
@@ -178,11 +179,11 @@ fn preview_only(tree: &UiTree, n: &UiNode) -> bool {
     }
 }
 
-fn secondary(s: impl Into<SharedString>) -> Div {
+fn secondary(palette: Chrome, s: impl Into<SharedString>) -> Div {
     div()
         .min_w_0()
         .text_size(CAPTION)
-        .text_color(rgb(C.muted))
+        .text_color(rgb(palette.muted))
         .child(s.into())
 }
 
@@ -208,6 +209,7 @@ fn content(
     cx: &Context<TerminalPane>,
 ) -> BoxNode {
     use UiKind::*;
+    let palette = crate::chrome::TrustedChrome::current(cx);
     let p = &node.content;
     let logo = node.kind == Image && layout::role(node, "logo");
     let has_label = p.label.as_deref().is_some_and(|s| !s.is_empty())
@@ -215,7 +217,7 @@ fn content(
     if logo {
         // A remote image is not a resource. Use an inert local mark, exposing
         // the supplied alternative text without drawing the wordmark twice.
-        el = el.child(icon(crate::chrome::Icon::Agent, C.accent).size(px(34.)));
+        el = el.child(icon(crate::chrome::Icon::Agent, palette.accent).size(px(34.)));
         if let Some(label) = p
             .label
             .as_ref()
@@ -226,9 +228,10 @@ fn content(
         }
     } else {
         if let Some(icon_name) = p.icon.as_deref() {
-            el = el.child(symbol(icon_name));
+            el = el.child(symbol(icon_name, palette));
         }
-        if let Some(label) = text::rich(p.label.as_deref(), p.label_spans.as_deref(), None) {
+        if let Some(label) = text::rich(palette, p.label.as_deref(), p.label_spans.as_deref(), None)
+        {
             el = el.child(label);
         }
     }
@@ -252,30 +255,34 @@ fn content(
         el = el.child(div().font_weight(FontWeight::SEMIBOLD).child(title.clone()));
     }
     if let Some(editor) = p.editor.as_deref() {
-        el = el.child(text::editor(node, editor, focused));
-    } else if let Some(body) = text::rich(p.text.as_deref(), p.spans.as_deref(), p.marks.as_deref())
-    {
+        el = el.child(text::editor(palette, node, editor, focused));
+    } else if let Some(body) = text::rich(
+        palette,
+        p.text.as_deref(),
+        p.spans.as_deref(),
+        p.marks.as_deref(),
+    ) {
         el = el.child(body);
     }
     if let Some(target) = &p.target {
         el = el.child(div().font_family(FAMILY).child(target.clone()));
     }
     if let Some(path) = &p.path {
-        el = el.child(secondary(path.clone()).font_family(FAMILY));
+        el = el.child(secondary(palette, path.clone()).font_family(FAMILY));
     }
     if let Some(link) = &p.link
         && !has_label
         && p.text.is_none()
     {
-        el = el.child(secondary(link.clone()));
+        el = el.child(secondary(palette, link.clone()));
     }
     if let Some(keys) = &p.keys {
         for key in keys {
-            el = el.child(secondary(key_name(key).to_owned()).text_size(MICRO));
+            el = el.child(secondary(palette, key_name(key).to_owned()).text_size(MICRO));
         }
     }
     match node.kind {
-        Spinner | Shimmer => el = el.child(div().size(px(7.)).rounded_full().bg(rgb(C.teal))),
+        Spinner | Shimmer => el = el.child(div().size(px(7.)).rounded_full().bg(rgb(palette.teal))),
         Effort if !has_label => {
             if let Some(level) = &p.style {
                 el = el.child(level.clone());
@@ -287,11 +294,16 @@ fn content(
                 .min_w(MD)
                 .w_full()
                 .h(XXS)
-                .bg(rgb(C.edge))
+                .bg(rgb(palette.edge))
                 .rounded_full();
             if let Some(value) = p.meter {
                 if (0.0..=1.0).contains(&value) {
-                    track = track.child(div().h_full().w(relative(value as f32)).bg(rgb(C.teal)));
+                    track = track.child(
+                        div()
+                            .h_full()
+                            .w(relative(value as f32))
+                            .bg(rgb(palette.teal)),
+                    );
                 }
                 if !has_label && p.text.is_none() {
                     let value = if (0.0..=1.0).contains(&value) && p.unit.is_none() {
@@ -299,7 +311,7 @@ fn content(
                     } else {
                         format!("{value}{}", p.unit.as_deref().unwrap_or_default())
                     };
-                    el = el.child(secondary(value).text_size(MICRO));
+                    el = el.child(secondary(palette, value).text_size(MICRO));
                 }
             }
             el = el.child(track);
@@ -312,14 +324,14 @@ fn content(
         _ => (),
     }
     if let Some(ms) = p.duration_ms.or(p.age_ms) {
-        el = el.child(secondary(format!("{:.1} s", ms as f64 / 1000.)).text_size(MICRO));
+        el = el.child(secondary(palette, format!("{:.1} s", ms as f64 / 1000.)).text_size(MICRO));
     }
     for s in [&p.status, &p.detail, &p.note]
         .into_iter()
         .flatten()
         .filter(|s| !s.is_empty())
     {
-        el = el.child(secondary(s.clone()));
+        el = el.child(secondary(palette, s.clone()));
     }
     if let Some(rows) = &p.rows {
         for row in rows {
@@ -379,7 +391,7 @@ fn content(
                     div()
                         .flex()
                         .gap(SM)
-                        .child(secondary(key.clone()))
+                        .child(secondary(palette, key.clone()))
                         .child(value.clone()),
                 );
             }
@@ -400,6 +412,7 @@ fn choice(
     enabled: bool,
     cx: &Context<TerminalPane>,
 ) -> AnyElement {
+    let palette = crate::chrome::TrustedChrome::current(cx);
     let active = node.content.active.as_ref() == Some(&c.id);
     let mut el = div()
         .id(SharedString::from(c.id.clone()))
@@ -407,12 +420,14 @@ fn choice(
         .px(SM)
         .py(XXS)
         .rounded(RADIUS)
-        .when(active, |d| d.bg(rgb(C.selected)).text_color(rgb(C.focus)));
-    if let Some(label) = text::rich(Some(&c.label), c.info.spans.as_deref(), None) {
+        .when(active, |d| {
+            d.bg(rgb(palette.selected)).text_color(rgb(palette.focus))
+        });
+    if let Some(label) = text::rich(palette, Some(&c.label), c.info.spans.as_deref(), None) {
         el = el.child(label);
     }
     if let Some(detail) = &c.info.detail {
-        el = el.child(secondary(detail.clone()));
+        el = el.child(secondary(palette, detail.clone()));
     }
     if c.info.disabled == Some(true) {
         el = el.opacity(0.5).on_click(|_, _, cx| cx.stop_propagation());
@@ -428,7 +443,7 @@ fn choice(
     el.into_any_element()
 }
 
-fn symbol(name: &str) -> gpui::Svg {
+fn symbol(name: &str, palette: Chrome) -> gpui::Svg {
     let glyph = match name {
         "chev" | "chevron-down" => Icon::ChevronDown,
         "folder" | "scratch-folder" => Icon::Folder,
@@ -448,7 +463,7 @@ fn symbol(name: &str) -> gpui::Svg {
         // Reserve the normal hit target without painting an unknown symbol.
         _ => return gpui::svg().size(crate::chrome::ICON).flex_none(),
     };
-    icon(glyph, C.muted)
+    icon(glyph, palette.muted)
 }
 
 #[cfg(test)]
@@ -478,7 +493,7 @@ mod tests {
                 let slot = size(crate::chrome::ICON, crate::chrome::ICON);
                 for name in ["copy", "edit", "unavailable-provider-icon", "\u{f013}"] {
                     assert_eq!(
-                        symbol(name)
+                        symbol(name, crate::chrome::TrustedChrome::current(cx))
                             .into_any_element()
                             .layout_as_root(space, window, cx),
                         slot,

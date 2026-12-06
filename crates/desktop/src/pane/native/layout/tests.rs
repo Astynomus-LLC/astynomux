@@ -54,14 +54,18 @@ fn usage_columns_use_painted_widths_and_reflow_as_columns(cx: &mut TestAppContex
             wrap: Some(Wrap::Enabled(true)),
             ..Default::default()
         }));
-        let mut stats = frame(&parent, Region::Layer);
+        let mut stats = frame(&parent, Region::Layer, Chrome::LIGHT);
         let mut probes = Vec::new();
         for (i, (&heading, value)) in labels
             .iter()
             .zip(["reset 57%", "$0.00", "32 requests", "Fri 4 Dec · 1 request"])
             .enumerate()
         {
-            let mut column = frame(&node(10 + i as u64, UiKind::Column), Region::Layer);
+            let mut column = frame(
+                &node(10 + i as u64, UiKind::Column),
+                Region::Layer,
+                Chrome::LIGHT,
+            );
             for s in [heading, value] {
                 let mut n = node(100 + probes.len() as u64, UiKind::Text);
                 n.content.role = Some("omp.usage.stat.label".into());
@@ -70,7 +74,7 @@ fn usage_columns_use_painted_widths_and_reflow_as_columns(cx: &mut TestAppContex
                     ..Default::default()
                 }));
                 let (text, layout) = label(s);
-                column = column.child(frame(&n, Region::Layer).child(text));
+                column = column.child(frame(&n, Region::Layer, Chrome::LIGHT).child(text));
                 probes.push((s, layout));
             }
             stats = stats.child(column);
@@ -105,11 +109,13 @@ fn actions_and_composer_keep_inline_glyph_runs_intact(cx: &mut TestAppContext) {
     ] {
         let (text, layout) = label(s);
         let (status, status_layout) = label("reset 57%");
-        let label_box = frame(&node(4, kind), Region::Dock).child(text);
-        let row = frame(&node(1, UiKind::Row), Region::Dock)
-            .child(frame(&node(2, UiKind::Icon), Region::Dock).child(div().size(ICON)))
+        let label_box = frame(&node(4, kind), Region::Dock, Chrome::LIGHT).child(text);
+        let row = frame(&node(1, UiKind::Row), Region::Dock, Chrome::LIGHT)
+            .child(
+                frame(&node(2, UiKind::Icon), Region::Dock, Chrome::LIGHT).child(div().size(ICON)),
+            )
             .child(label_box)
-            .child(frame(&node(5, UiKind::Text), Region::Dock).child(status));
+            .child(frame(&node(5, UiKind::Text), Region::Dock, Chrome::LIGHT).child(status));
         draw(cx, 114., row);
         let a = ink(&layout, s);
         let b = ink(&status_layout, "reset 57%");
@@ -144,9 +150,9 @@ fn composer_tip_wraps_inside_the_remaining_row_width(cx: &mut TestAppContext) {
     let row = &tree.nodes[&1];
     let s = "A longer tip beside an icon should wrap and keep its final word visible.";
     let (text, probe) = label(s);
-    let content = flow(frame(row, Region::Main), row, None, &tree)
-        .child(frame(&tree.nodes[&2], Region::Main).child(div().size(ICON)))
-        .child(frame(&tree.nodes[&3], Region::Main).child(text));
+    let content = flow(frame(row, Region::Main, Chrome::LIGHT), row, None, &tree)
+        .child(frame(&tree.nodes[&2], Region::Main, Chrome::LIGHT).child(div().size(ICON)))
+        .child(frame(&tree.nodes[&3], Region::Main, Chrome::LIGHT).child(text));
     draw(cx, 200., content);
     let first = probe.position_for_index(0).unwrap();
     let last = probe.position_for_index(s.len()).unwrap();
@@ -175,7 +181,7 @@ fn character_extent_uses_the_nodes_inherited_font(cx: &mut TestAppContext) {
     };
     let n = &tree.nodes[&1];
     let (digit, probe) = label("0");
-    let sized = finish(frame(n, Region::Main).child(digit), n, &tree);
+    let sized = finish(frame(n, Region::Main, Chrome::LIGHT).child(digit), n, &tree);
     draw(
         cx,
         640.,

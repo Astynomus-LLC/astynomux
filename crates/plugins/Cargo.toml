@@ -9,6 +9,13 @@ anyhow.workspace = true
 astynomux-client = { path = "../client" }
 cap-fs-ext = "4"
 cap-std = "4"
+jsonc-parser = "0.26"
+jsonschema = { version = "0.37", default-features = false }
+oxc_allocator = "0.137"
+oxc_ast = "0.137"
+oxc_ast_visit = "0.137"
+oxc_parser = { version = "0.137", default-features = false }
+oxc_span = "0.137"
 notify = "8"
 rquickjs = { version = "0.12", default-features = false, features = ["std"] }
 schemars = "1"

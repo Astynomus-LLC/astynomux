@@ -24,6 +24,55 @@ fn watching(client: DaemonClient) -> (watch::Receiver<TreeView>, JoinHandle<Resu
     )
 }
 
+#[tokio::test(start_paused = true)]
+async fn resumable_tree_replaces_nodes_and_stops_on_a_wrongly_addressed_update() {
+    use crate::RecoveryStatus;
+    let (client, mut peer) = crate::test_socket::resumable();
+    let (mut rx, worker) = watching(client);
+    for generation in 1..=2 {
+        let (request, mut channel) = peer.next().await;
+        assert!(matches!(
+            request,
+            Request::SubscribeTree {
+                session: SESSION,
+                pane: Some(PANE)
+            }
+        ));
+        let next = if generation == 1 {
+            Some(tree(TREE))
+        } else {
+            None
+        };
+        write_reply(&mut channel, &snapshot(9, next)).await.unwrap();
+        at(&mut rx, generation, 9).await;
+        if generation == 1 {
+            drop(channel);
+            let lost = rx
+                .wait_for(|v| matches!(v, TreeView::Offline { .. }))
+                .await
+                .unwrap();
+            assert_eq!(lost.snapshot().unwrap().tree.as_ref().unwrap().id, TREE);
+        } else {
+            assert!(ready(&rx.borrow()).tree.is_none());
+            write_reply(
+                &mut channel,
+                &Reply::TreeUpdate {
+                    session: SESSION,
+                    pane: PANE - 1,
+                    revision: 10,
+                    change: Arc::new(TreeChange::Rows),
+                },
+            )
+            .await
+            .unwrap();
+        }
+    }
+    worker.await.unwrap().unwrap_err();
+    assert!(matches!(&*rx.borrow(),
+        TreeView::Offline { status: RecoveryStatus::Stopped, last: Some(cut), .. }
+            if cut.generation == 2 && cut.revision == 9 && cut.tree.is_none()));
+}
+
 async fn subscription(listener: &Listener) -> Stream {
     let (request, stream) = accept(listener).await;
     assert!(matches!(
